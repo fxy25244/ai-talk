@@ -128,6 +128,11 @@ footer button{border:none;border-radius:20px;font-size:14px;font-weight:500;curs
 .btn-danger{background:#ffebeb;color:#d70015;width:100%;margin-top:2px}
 .memory-list{max-height:320px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding-right:2px}
 .memory-item,.state-item,.growth-item,.self-item{background:#fafafa;border:1px solid #eee;border-radius:10px;padding:9px 10px;display:flex;flex-direction:column;gap:4px}
+.mood-item{background:#fbfaf7;border-color:#eadfce;border-left:3px solid #c7b9a5}
+.state-list{display:flex;flex-direction:column;gap:8px}
+.state-list.expanded{max-height:320px;overflow-y:auto;padding-right:2px}
+.concern-toggle{align-self:flex-start;margin-top:6px}
+.action-btn.danger{color:#d70015}
 .item-meta{font-size:10px;color:#999}
 .item-content{font-size:13px;color:#333;line-height:1.55;word-break:break-word}
 .item-actions{display:flex;gap:10px;justify-content:flex-end;align-items:center}
@@ -233,12 +238,22 @@ footer button{border:none;border-radius:20px;font-size:14px;font-weight:500;curs
 
       <section>
         <h4>她最近在意的事</h4>
-        <div v-if="!profile.states.length" class="hint">暂无。内在状态会在对话后慢慢形成。</div>
-        <div v-for="st in profile.states" :key="st.id" class="state-item">
-          <div class="item-content">{{ st.text }}</div>
-          <div class="item-meta">{{ st.status === 'active' ? '仍在影响她' : st.status === 'fading' ? '正在淡化' : '已经放下' }}</div>
-          <button class="link-danger" @click="deleteState(st.id)">删除</button>
+        <div v-if="currentMood" class="state-item mood-item">
+          <div class="item-meta">此刻的情绪底色 · {{ currentMood.status === 'fading' ? '正在淡化' : '正在影响她' }}</div>
+          <div class="item-content">{{ currentMood.text }}</div>
+          <button class="link-danger" @click="deleteState(currentMood.id)">删除</button>
         </div>
+        <div v-if="!currentMood && !concernStates.length" class="hint">暂无。内在状态会在对话后慢慢形成。</div>
+        <div v-if="concernStates.length" class="state-list" :class="{ expanded: showAllConcerns }">
+          <div v-for="st in visibleConcerns" :key="st.id" class="state-item">
+            <div class="item-content">{{ st.text }}</div>
+            <div class="item-meta">{{ st.status === 'active' ? '仍在影响她' : st.status === 'fading' ? '正在淡化' : '已经放下' }}</div>
+            <button class="link-danger" @click="deleteState(st.id)">删除</button>
+          </div>
+        </div>
+        <button v-if="concernStates.length > 3" class="link-quiet concern-toggle" @click="showAllConcerns = !showAllConcerns">
+          {{ showAllConcerns ? '收起' : '展开其余 ' + (concernStates.length - 3) + ' 条' }}
+        </button>
       </section>
 
       <section>
@@ -322,6 +337,7 @@ footer button{border:none;border-radius:20px;font-size:14px;font-weight:500;curs
             <div v-if="branches?.[i] && branches[i].list?.length > 1" class="route-switcher"><button @click="switchRoute(i, -1)">&#9664;</button><span>路线 {{ branches[i].active + 1 }} / {{ branches[i].list?.length }}</span><button @click="switchRoute(i, 1)">&#9654;</button></div>
             <button v-if="m.role === 'user'" @click="startEdit(i)" class="action-btn">&#9998; 修改</button>
             <button v-if="i === messages.length - 1 && m.role === 'assistant'" @click="regenerate" class="action-btn">&#128260; 重生成</button>
+            <button @click="deleteMessage(i)" class="action-btn danger">删除</button>
           </div>
         </div>
       </div>
@@ -378,6 +394,7 @@ createApp({
     const EMBED_DIM = 512;
     const QUERY_PREFIX = '为这个句子生成表示以用于检索相关文章：';
     const REFLECT_EVERY = 6;
+    const PROACTIVE_RATE = 0.15;
     const PLACEHOLDER = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
 
     const uid = (prefix) => prefix + '_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -500,15 +517,21 @@ createApp({
     const editInput = ref('');
     const isGeneratingDiary = ref(false);
     const isReflecting = ref(false);
+    const isProactive = ref(false);
     const isRebuilding = ref(false);
     const isCleaning = ref(false);
     const isSummarizingSegment = ref(false);
     const visibleStartIndex = ref(0);
     const stickToBottom = ref(true);
     const isLoadingOlder = ref(false);
+    const showAllConcerns = ref(false);
     const HISTORY_PAGE = 30;
 
     let loadingTimer = null;
+    let proactiveAbort = null;
+    let proactiveMsgId = null;
+    let proactivePromise = null;
+    let recentProactiveMemoryIds = [];
     let activeAbort = null;
     let extractor = null;
     let embedLoadPromise = null;
@@ -521,6 +544,12 @@ createApp({
     const dislikesText = computed({ get: () => profile.value.persona.dislikes.join('、'), set: v => { profile.value.persona.dislikes = splitList(v); } });
     const examplesText = computed({ get: () => profile.value.persona.examples.join('\n'), set: v => { profile.value.persona.examples = String(v || '').split('\n').map(x => x.trim()).filter(Boolean).slice(0, 6); } });
     const activeSelfNotes = computed(() => profile.value.selfModel.filter(s => s.status === 'active'));
+    const currentMood = computed(() => {
+      const list = profile.value.states.filter(s => s.kind === 'mood' && s.status !== 'resolved');
+      return list.length ? list[list.length - 1] : null;
+    });
+    const concernStates = computed(() => profile.value.states.filter(s => s.kind !== 'mood'));
+    const visibleConcerns = computed(() => showAllConcerns.value ? concernStates.value : concernStates.value.slice(-3));
     const pendingImpressionCount = computed(() => memories.value.filter(m => m.impressionWorthy && !m.impressionApplied).length);
 
     const getKey = (base) => `role_${activeRoleId.value}_${base}`;
@@ -605,11 +634,20 @@ createApp({
       return s.replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').trim();
     }
 
+    function isRemovablePlaceholderMessage(m) {
+      if (!m || m.role !== 'assistant') return false;
+      const c = String(m.content || '').trim();
+      if (!c) return false;
+      const withoutError = c.replace(/\[出错\][\s\S]*$/, '').trim();
+      return /^[（(]\s*图片过大\s*[）)]$/.test(withoutError);
+    }
+
     function normalizeMessages(raw) {
       if (!Array.isArray(raw)) return [];
       const out = [];
       for (const m of raw) {
         if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+        if (isRemovablePlaceholderMessage(m)) continue;
         out.push({
           id: m.id || uid('msg'),
           role: m.role,
@@ -665,6 +703,26 @@ createApp({
         timestamp: x.timestamp || Date.now(),
         reality: 'imagined'
       }));
+    }
+
+    function applyMoodAbsenceDecay() {
+      const last = Number(profile.value.meta.lastActiveAt || 0);
+      if (!last) return false;
+      const gap = Date.now() - last;
+      if (gap < 24 * 3600 * 1000) return false;
+      let changed = false;
+      for (const m of profile.value.states.filter(s => s.kind === 'mood' && s.status !== 'resolved')) {
+        if (gap >= 72 * 3600 * 1000) {
+          m.status = 'resolved';
+          m.reviewAfter = 4;
+        } else {
+          if (m.status === 'active') m.status = 'fading';
+          m.reviewAfter = Math.max(m.reviewAfter || 0, 2);
+        }
+        m.updatedAt = Date.now();
+        changed = true;
+      }
+      return changed;
     }
 
     async function saveAppSettings() {
@@ -727,6 +785,7 @@ createApp({
       const oldCfg = await dbGet(getKey('cfg'), null);
       const rawProfile = await dbGet(getKey('profile'), null);
       profile.value = normalizeProfile(rawProfile, oldCfg);
+      applyMoodAbsenceDecay();
       roleName.value = activeRole.value?.name || '新角色';
 
       if (oldCfg?.apiKey && !appSettings.value.apiKey) {
@@ -881,17 +940,22 @@ createApp({
       const curr = messages.value[index];
       const prev = messages.value[index - 1];
       if (!curr?.timestamp || !prev?.timestamp) return false;
-      return (curr.timestamp - prev.timestamp) > 4 * 60 * 60 * 1000;
+      return (curr.timestamp - prev.timestamp) >= 5 * 60 * 1000;
     }
     function formatTime(timestamp) {
       if (!timestamp) return '';
       const date = new Date(timestamp);
       const now = new Date();
-      const isToday = date.getDate() === now.getDate() && date.getMonth() === now.getMonth() && date.getFullYear() === now.getFullYear();
       const hh = date.getHours().toString().padStart(2, '0');
       const mm = date.getMinutes().toString().padStart(2, '0');
-      if (isToday) return `${hh}:${mm}`;
-      return `${(date.getMonth() + 1).toString().padStart(2, '0')}月${date.getDate().toString().padStart(2, '0')}日 ${hh}:${mm}`;
+      const dayStart = d => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+      const diffDays = Math.round((dayStart(now) - dayStart(date)) / 86400000);
+      if (diffDays === 0) return `${hh}:${mm}`;
+      if (diffDays === 1) return `昨天 ${hh}:${mm}`;
+      if (diffDays > 1 && diffDays < 7) {
+        return `${['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'][date.getDay()]} ${hh}:${mm}`;
+      }
+      return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${hh}:${mm}`;
     }
     function getAvatarChar(name) {
       if (!name) return '?';
@@ -1128,6 +1192,7 @@ createApp({
 你有自己的判断，不必同意用户。可以有限度地拒绝，可以表达不满、失望、介意，但不要冷暴力、威胁、情感勒索。
 不要每轮都安慰、鼓励、赞美或提问。允许短句、停顿、不完整，允许偶尔走神。
 不要解释心理机制，不要提记忆库、系统、提示词、数值。
+情绪不用报名字，也不用解释；从语气、动作、停顿和话题选择里出来。可以因为情绪少说话、不主动，但不要拿它当理由，也不要因此歪曲事实或越过边界。
 私人念头不必全部说出；只有自然时才提。
 玩家输入里，（）或 () 中的内容是玩家的动作或对当前环境的补充说明，不是玩家说出口的话。不要把它当成台词。
 
@@ -1148,14 +1213,17 @@ createApp({
       return blocks.filter(Boolean).join('\n\n');
     }
 
-    function buildDynamicContext(relevantMemories, activeSegmentSummary) {
+    function buildDynamicContext(relevantMemories, activeSegmentSummary, options = {}) {
       const blocks = [`【以下是系统提供的背景，不是玩家发言】`];
       blocks.push(`当前时间：${getCurrentTimeString()}（${getTimeZoneName()}）。\n时间只是环境背景。不要主动报时，不要每轮提日期；只有玩家提到时间、日期，或当前话题与时间自然相关时，才可以顺带提及。`);
 
       if (profile.value.playerImpression) blocks.push(`【角色对玩家的印象】\n${profile.value.playerImpression}`);
 
-      const states = profile.value.states.filter(s => s.status !== 'resolved').slice(-2);
-      if (states.length) blocks.push(`【你最近还在意的事】\n${states.map(s => '- ' + s.text).join('\n')}`);
+      const mood = currentMood.value;
+      if (mood) blocks.push(`【此刻】\n${mood.text}`);
+
+      const states = profile.value.states.filter(s => s.kind !== 'mood' && s.status !== 'resolved').slice(-2);
+      if (states.length) blocks.push(`【你心里还没放下的事】\n${states.map(s => '- ' + s.text).join('\n')}`);
 
       const growth = profile.value.growth.filter(g => g.status === 'active').slice(-2);
       if (growth.length) blocks.push(`【你最近的变化】\n${growth.map(g => '- ' + g.text).join('\n')}`);
@@ -1169,7 +1237,8 @@ createApp({
       if (segmentSummary) blocks.push(`【本次连续对话较早部分的摘要】\n${segmentSummary}`);
 
       if (relevantMemories && relevantMemories.length) {
-        blocks.push(`【调出的记忆】\n${relevantMemories.map(m => {
+        const memoryTitle = options.proactive ? '【你忽然想起】' : '【调出的记忆】';
+        blocks.push(`${memoryTitle}\n${relevantMemories.map(m => {
           let note = '';
           if (m.reality === 'imagined') note = '（这是你想象或手记里的，不是共同经历）';
           else if (m.reality === 'inferred') note = '（这是你的理解，不一定是事实）';
@@ -1423,8 +1492,8 @@ createApp({
       const apiKey = (appSettings.value.apiKey || '').trim();
       if (!apiKey) throw new Error('请先在设置里填写 API Key');
       const baseUrl = (appSettings.value.baseUrl || 'https://api.deepseek.com').replace(/\/+$/, '');
-      const controller = new AbortController();
-      activeAbort = controller;
+      const controller = options.controller || new AbortController();
+      if (!options.controller) activeAbort = controller;
       const timeout = setTimeout(() => controller.abort(), 120000);
       try {
         const body = {
@@ -1605,6 +1674,9 @@ createApp({
         await saveMessages();
         scrollToLatest(false);
         if (appSettings.value.apiKey) setTimeout(() => { maybeReflect(false); }, 1200);
+        if (!assistant.error && assistant.origin !== 'proactive' && Math.random() < PROACTIVE_RATE) {
+          setTimeout(() => { maybeProactive(); }, 0);
+        }
       }
     }
 
@@ -1613,6 +1685,18 @@ createApp({
       const text = input.value.trim();
       const img = pendingImage.value;
       if (!text && !img) return;
+
+      if (proactivePromise) {
+        loading.value = true;
+        startLoadingText();
+        loadingText.value = '等她说完…';
+        try {
+          await proactivePromise;
+        } finally {
+          stopLoadingText();
+          loading.value = false;
+        }
+      }
 
       let attachment = null;
       if (img) {
@@ -1648,6 +1732,111 @@ createApp({
       if (activeAbort) { try { activeAbort.abort(); } catch (e) {} }
     }
 
+    function proactiveMemoryWeight(m) {
+      const base = m.importance === 'core' ? 3 : m.importance === 'high' ? 2 : 1;
+      const age = Math.max(0, (Date.now() - (m.createdAt || Date.now())) / 86400000);
+      return base * (1 + 1 / (1 + age / 30));
+    }
+
+    function pickProactiveMemories() {
+      const pool = memories.value.filter(m => m.status === 'active' && m.content);
+      if (!pool.length) return [];
+      const fresh = pool.filter(m => !recentProactiveMemoryIds.includes(m.id));
+      const source = fresh.length >= 2 ? fresh : pool;
+      const count = Math.min(source.length, 1 + Math.floor(Math.random() * 3));
+      const picked = [];
+      const used = new Set();
+      while (picked.length < count && used.size < source.length) {
+        const candidates = source.filter(m => !used.has(m.id));
+        if (!candidates.length) break;
+        const total = candidates.reduce((sum, m) => sum + proactiveMemoryWeight(m), 0);
+        let r = Math.random() * total;
+        let chosen = candidates[candidates.length - 1];
+        for (const m of candidates) {
+          r -= proactiveMemoryWeight(m);
+          if (r <= 0) { chosen = m; break; }
+        }
+        used.add(chosen.id);
+        picked.push(chosen);
+      }
+      recentProactiveMemoryIds = picked.map(m => m.id).concat(recentProactiveMemoryIds).slice(0, 6);
+      return picked;
+    }
+
+    async function buildProactiveApiMessages() {
+      const end = messages.value.length - 1;
+      if (end < 0) return [];
+      const segmentStart = segmentStartAt(end);
+      const start = Math.max(segmentStart, end - 19);
+      const api = [{ role: 'system', content: buildStableSystem({ includePrevious: false }) }];
+      for (let i = start; i <= end; i++) {
+        const m = messages.value[i];
+        if (!m || isBadHistoryMessage(m)) continue;
+        if (m.role === 'assistant' && !m.content) continue;
+        if (!m.content) continue;
+        api.push({ role: m.role, content: m.content });
+      }
+      const picked = pickProactiveMemories();
+      const dynamic = buildDynamicContext(picked, '', { proactive: true });
+      api.push({
+        role: 'user',
+        content: `${dynamic}\n\n【现在没有玩家新发言】\n是你自己想开口，不是在接玩家的话。可以接着刚才，也可以忽然想起别的；不用解释为什么现在说。最多问一个问题，不要连续追问。`
+      });
+      return api;
+    }
+
+    function cancelProactive() {
+      if (proactiveAbort) { try { proactiveAbort.abort(); } catch (e) {} }
+      if (proactiveMsgId) {
+        const idx = messages.value.findIndex(m => m.id === proactiveMsgId);
+        if (idx >= 0 && messages.value[idx].origin === 'proactive') messages.value.splice(idx, 1);
+        proactiveMsgId = null;
+        saveMessages();
+      }
+    }
+
+    async function maybeProactive() {
+      if (isProactive.value || proactivePromise || loading.value || isReflecting.value) return;
+      if (document.visibilityState !== 'visible') return;
+      if (!appSettings.value.apiKey || !messages.value.length) return;
+      const task = (async () => {
+        isProactive.value = true;
+        const controller = new AbortController();
+        proactiveAbort = controller;
+        let msg = null;
+        try {
+          const api = await buildProactiveApiMessages();
+          if (!api.length || controller.signal.aborted) return;
+          msg = { id: uid('msg'), role: 'assistant', content: '', timestamp: Date.now(), origin: 'proactive', reality: 'actual', error: false, sources: [], attachments: [] };
+          messages.value.push(msg);
+          proactiveMsgId = msg.id;
+          await streamChat(api, (delta) => {
+            msg.content += delta;
+            scheduleScroll();
+          }, 300, null, { controller, disableTools: true });
+          if (!msg.content.trim()) throw new Error('empty');
+          msg.timestamp = Date.now();
+          await saveMessages();
+        } catch (e) {
+          if (msg) {
+            const idx = messages.value.findIndex(m => m.id === msg.id);
+            if (idx >= 0) messages.value.splice(idx, 1);
+            await saveMessages();
+          }
+        } finally {
+          isProactive.value = false;
+          if (proactiveAbort === controller) proactiveAbort = null;
+          proactiveMsgId = null;
+        }
+      })();
+      proactivePromise = task;
+      try {
+        await task;
+      } finally {
+        if (proactivePromise === task) proactivePromise = null;
+      }
+    }
+
     async function maybeReflect(force = false) {
       if (isReflecting.value || loading.value) return;
       if (!appSettings.value.apiKey) { if (force) notify('请先填写 API Key'); return; }
@@ -1665,7 +1854,8 @@ createApp({
       isReflecting.value = true;
       try {
         const context = slice.slice(-16);
-        const existingStates = profile.value.states.filter(s => s.status !== 'resolved').slice(-8);
+        const moodState = profile.value.states.filter(s => s.kind === 'mood' && s.status !== 'resolved').slice(-1)[0];
+        const existingStates = profile.value.states.filter(s => s.kind !== 'mood' && s.status !== 'resolved').slice(-8);
         const existingMemories = memories.value.filter(m => m.status === 'active').slice(-10);
         const pendingImpression = memories.value
           .filter(m => m.impressionWorthy && !m.impressionApplied)
@@ -1683,7 +1873,7 @@ createApp({
         const schema = `严格输出 JSON，不要输出 Markdown：
 {
   "memories": [{"kind":"base|episodic|relationship|self|growth","content":"一句具体、可检索的记忆","sourceMessageIds":["msg_id"],"scope":"shared|self","reality":"actual|imagined|inferred","importance":"normal|high|core","impressionWorthy":false}],
-  "state_updates": [{"action":"add|update","id":"已有状态 id（update 时填）","text":"自然语言描述的心理影响","status":"active|fading|resolved","sourceMemoryIds":["mem_id"],"sourceMessageIds":["msg_id"]}],
+  "state_updates": [{"action":"add|update","kind":"mood|concern","id":"已有状态 id（update 时填）","text":"自然语言描述的心理影响","status":"active|fading|resolved","sourceMemoryIds":["mem_id"],"sourceMessageIds":["msg_id"]}],
   "thoughts": [{"text":"一句未完成的念头，可以没有","sourceMemoryIds":["mem_id"]}],
   "growth": [{"text":"有证据的变化","evidenceMemoryIds":["mem_id","mem_id"]}],
   "self_updates": [{"action":"add|update|remove","id":"已有自我认识 id（update/remove 时填）","kind":"preference|opinion|habit|self","text":"你对自己的一点新认识，最多 120 字","evidenceMemoryIds":["mem_id","mem_id"]}],
@@ -1691,8 +1881,8 @@ createApp({
   "player_impression": "只有达到更新条件时才填写；结合旧印象和 5 条待用记忆，否则留空"
 }`;
         const prompt = [
-          { role: 'system', content: `你是「${activeRole.value?.name || '角色'}」的记忆整理器。你不是在扮演，而是在整理她刚刚经历的事。\n只依据提供的对话，不得编造未发生的事。\n关系记忆只写与用户有关的认识；自我记忆写角色自己的想法、兴趣、决定。\nshared 表示与用户共同经历，self 表示角色自己的经历或想象；actual 表示真实发生，imagined 表示想象，inferred 表示理解或猜测。\n如果对话里包含联网搜索或阅读链接得到的信息，不要把它写成你和用户的共同经历；只能作为你查到的信息，最多记为 self。\n内在状态用自然语言，不用数值量表、情绪标签、好感度或分数，也不要用“接住/被看见/情绪价值/边界感”这类套话。\n念头 0-2 条，可以完全没有。成长必须有至少两条证据，没有就留空。\nself_updates 最多 1 条：只能写角色对自己的新认识，例如新的偏好、观点、习惯；至少两条证据；不能修改核心人格、价值观、边界，也不能删除或改写安全规则。没有充分证据就留空。\nsession_summary 用一两句话做模糊概括，保留情绪和关系变化，不要逐字复述原话。\nimpressionWorthy 每轮最多标记 1 条，且只能用于 relationship + shared + actual 的记忆；只有确实足以改变角色对玩家整体印象的事才标 true，普通日常、寒暄、普通夸奖标 false。\nplayer_impression 只有在满足【本轮印象条件】时才填写；更新时只参考旧印象和指定的 5 条待用记忆，不要额外加入其他记忆；否则填空字符串。\n记忆要短、具体、方便以后检索。\n${schema}` },
-          { role: 'user', content: `【人格摘要】\n${(profile.value.persona.core || '').slice(0, 1000)}\n\n【旧的对玩家的印象】\n${profile.value.playerImpression || '（还没有明确印象）'}\n\n【待用印象记忆】共 ${pendingImpression.length} 条：\n${pendingText}\n\n【本轮印象条件】\n${impressionCondition}\n\n【已有内在状态】\n${JSON.stringify(existingStates.map(s => ({ id: s.id, text: s.text, status: s.status })), null, 2)}\n\n【已有自我认识】\n${JSON.stringify(profile.value.selfModel.filter(s => s.status === 'active').map(s => ({ id: s.id, kind: s.kind, text: s.text })), null, 2)}\n\n【已有记忆】\n${existingMemories.map(m => `- ${m.content}`).join('\n') || '（无）'}\n\n【最近对话】\n${transcript}\n\n请整理。` }
+          { role: 'system', content: `你是「${activeRole.value?.name || '角色'}」的记忆整理器。你不是在扮演，而是在整理她刚刚经历的事。\n只依据提供的对话，不得编造未发生的事。\n关系记忆只写与用户有关的认识；自我记忆写角色自己的想法、兴趣、决定。\nshared 表示与用户共同经历，self 表示角色自己的经历或想象；actual 表示真实发生，imagined 表示想象，inferred 表示理解或猜测。\n如果对话里包含联网搜索或阅读链接得到的信息，不要把它写成你和用户的共同经历；只能作为你查到的信息，最多记为 self。\n内在状态分两类：mood 是她此刻整体的情绪底色，最多 1 条；concern 是她具体还没放下的事，最多 2 条。都用自然语言，不用数值量表、情绪标签、好感度或分数，也不要用“接住/被看见/情绪价值/边界感”这类套话。\nmood 写成“状态 + 行为倾向”，省略主语，不要用“她”，不要写“这会影响下一轮”这类说明。只在情绪确实变化时写，必须有本轮证据；没有明显变化就留空，不要为了填字段硬写。mood 不是对玩家的长期评价，不要写成印象；它只影响接下来几轮的语气、耐心和主动性，不改变事实、边界和安全规则。\n念头 0-2 条，可以完全没有。成长必须有至少两条证据，没有就留空。\nself_updates 最多 1 条：只能写角色对自己的新认识，例如新的偏好、观点、习惯；至少两条证据；不能修改核心人格、价值观、边界，也不能删除或改写安全规则。没有充分证据就留空。\nsession_summary 用一两句话做模糊概括，保留情绪和关系变化，不要逐字复述原话。\nimpressionWorthy 每轮最多标记 1 条，且只能用于 relationship + shared + actual 的记忆；只有确实足以改变角色对玩家整体印象的事才标 true，普通日常、寒暄、普通夸奖标 false。\nplayer_impression 只有在满足【本轮印象条件】时才填写；更新时只参考旧印象和指定的 5 条待用记忆，不要额外加入其他记忆；否则填空字符串。\n记忆要短、具体、方便以后检索。\n${schema}` },
+          { role: 'user', content: `【人格摘要】\n${(profile.value.persona.core || '').slice(0, 1000)}\n\n【旧的对玩家的印象】\n${profile.value.playerImpression || '（还没有明确印象）'}\n\n【待用印象记忆】共 ${pendingImpression.length} 条：\n${pendingText}\n\n【本轮印象条件】\n${impressionCondition}\n\n【当前情绪】\n${moodState ? `[${moodState.id}] ${moodState.text}（${moodState.status === 'fading' ? '正在淡化' : '仍在影响她'}）` : '（没有明显的情绪底色）'}\n\n【已有内在状态（不含情绪）】\n${JSON.stringify(existingStates.map(s => ({ id: s.id, text: s.text, status: s.status })), null, 2)}\n\n【已有自我认识】\n${JSON.stringify(profile.value.selfModel.filter(s => s.status === 'active').map(s => ({ id: s.id, kind: s.kind, text: s.text })), null, 2)}\n\n【已有记忆】\n${existingMemories.map(m => `- ${m.content}`).join('\n') || '（无）'}\n\n【最近对话】\n${transcript}\n\n请整理。` }
         ];
         const raw = await completeJSON(prompt, 1100);
         const obj = extractJSON(raw);
@@ -1749,15 +1939,47 @@ createApp({
         memIds.add(mem.id);
       }
 
-      for (const s of (Array.isArray(obj.state_updates) ? obj.state_updates : []).slice(0, 3)) {
-        const text = String(s.text || '').trim();
+      let moodUpdated = false;
+      for (const s of (Array.isArray(obj.state_updates) ? obj.state_updates : []).slice(0, 4)) {
+        const text = String(s.text || '').trim().slice(0, 240);
         if (!text) continue;
         const srcMem = (Array.isArray(s.sourceMemoryIds) ? s.sourceMemoryIds : []).filter(id => memIds.has(id));
         const srcMsg = (Array.isArray(s.sourceMessageIds) ? s.sourceMessageIds : []).filter(id => msgIds.has(id));
         if (!srcMem.length && !srcMsg.length) continue;
+        const kind = s.kind === 'mood' ? 'mood' : 'concern';
         const status = ['active', 'fading', 'resolved'].includes(s.status) ? s.status : 'active';
+
+        if (kind === 'mood') {
+          if (moodUpdated) continue;
+          let st = profile.value.states.find(x => x.kind === 'mood' && x.status !== 'resolved');
+          if (s.action === 'update' && s.id) {
+            const byId = profile.value.states.find(x => x.id === s.id && x.kind === 'mood');
+            if (byId) st = byId;
+          }
+          if (st && st.text === text && st.status === status) continue;
+          if (!st) {
+            st = { id: uid('mood'), kind: 'mood', text, status, sourceMemoryIds: srcMem, sourceMessageIds: srcMsg, createdAt: Date.now(), updatedAt: Date.now(), reviewAfter: 0 };
+            profile.value.states.push(st);
+          } else {
+            st.text = text;
+            st.status = status;
+            st.sourceMemoryIds = srcMem;
+            st.sourceMessageIds = srcMsg;
+            st.updatedAt = Date.now();
+            st.reviewAfter = 0;
+          }
+          for (const other of profile.value.states) {
+            if (other.id !== st.id && other.kind === 'mood' && other.status !== 'resolved') {
+              other.status = 'resolved';
+              other.updatedAt = Date.now();
+            }
+          }
+          moodUpdated = true;
+          continue;
+        }
+
         if (s.action === 'update' && s.id) {
-          const st = profile.value.states.find(x => x.id === s.id);
+          const st = profile.value.states.find(x => x.id === s.id && x.kind !== 'mood');
           if (!st) continue;
           st.text = text;
           st.status = status;
@@ -1766,6 +1988,20 @@ createApp({
           st.updatedAt = Date.now();
         } else {
           profile.value.states.push({ id: uid('st'), kind: 'concern', text, status, sourceMemoryIds: srcMem, sourceMessageIds: srcMsg, createdAt: Date.now(), updatedAt: Date.now(), reviewAfter: 0 });
+        }
+      }
+
+      if (!moodUpdated) {
+        const moods = profile.value.states.filter(x => x.kind === 'mood' && x.status !== 'resolved');
+        for (const m of moods) {
+          m.reviewAfter = (m.reviewAfter || 0) + 1;
+          if (m.reviewAfter >= 4) {
+            m.status = 'resolved';
+            m.updatedAt = Date.now();
+          } else if (m.reviewAfter >= 2 && m.status === 'active') {
+            m.status = 'fading';
+            m.updatedAt = Date.now();
+          }
         }
       }
 
@@ -1972,6 +2208,21 @@ createApp({
       profile.value.states = profile.value.states.filter(s => s.id !== id);
       await saveProfile();
     }
+    async function deleteMessage(index) {
+      if (loading.value || isProactive.value) return notify('正在生成，稍后再删');
+      const m = messages.value[index];
+      if (!m) return;
+      if (!confirm('删除这条消息？')) return;
+      await deleteAttachmentsForMessages([m]);
+      if (profile.value.meta.lastReflectedMessageId === m.id) {
+        profile.value.meta.lastReflectedMessageId = messages.value[index - 1]?.id || null;
+        await saveProfile();
+      }
+      messages.value.splice(index, 1);
+      clampHistoryWindow();
+      await saveMessages();
+      notify('已删除');
+    }
     async function deleteGrowth(id) {
       profile.value.growth = profile.value.growth.filter(g => g.id !== id);
       await saveProfile();
@@ -2023,6 +2274,8 @@ createApp({
     async function switchRole(id) {
       if (id === activeRoleId.value) { showSidebar.value = false; return; }
       if (loading.value) return notify('回复中，稍后再切换');
+      cancelProactive();
+      showAllConcerns.value = false;
       await saveProfile(); await saveMessages(); await saveMemories(); await saveJournal(); await saveBranches();
       activeRoleId.value = id;
       localStorage.setItem('active_role_id', id);
@@ -2070,6 +2323,8 @@ createApp({
 
     async function clearChat() {
       if (!confirm('清空当前角色的全部对话？记忆和人格会保留。')) return;
+      cancelProactive();
+      showAllConcerns.value = false;
       await deleteAttachmentsForMessages(messages.value);
       messages.value = [];
       branches.value = {};
@@ -2247,8 +2502,10 @@ createApp({
     function handleVisibility() {
       if (document.visibilityState === 'hidden') {
         profile.value.meta.lastActiveAt = Date.now();
+        cancelProactive();
         saveProfile(); saveMessages(); saveMemories();
       } else {
+        if (applyMoodAbsenceDecay()) saveProfile();
         if (appSettings.value.apiKey && messages.value.length && !loading.value) {
           setTimeout(() => { maybeReflect(false); }, 800);
         }
@@ -2264,6 +2521,7 @@ createApp({
       saveProfile(); saveMessages(); saveMemories();
       revokeAllAttachmentUrls();
       stopLoadingText();
+      cancelProactive();
       if (activeAbort) { try { activeAbort.abort(); } catch (e) {} }
       document.removeEventListener('visibilitychange', handleVisibility);
     });
@@ -2273,13 +2531,13 @@ createApp({
       showSidebar, showSettings, showDiary, isAppReady, loading, loadingText, input, pendingImage, fileInput, importFile, listEl,
       visibleStartIndex, stickToBottom, isLoadingOlder, onMainScroll, loadOlder, scrollToLatest,
       editingIndex, editInput, isGeneratingDiary, isReflecting, isRebuilding, isCleaning, toast, needsRebuildCount,
-      activeSelfNotes,
+      activeSelfNotes, currentMood, concernStates, visibleConcerns, showAllConcerns,
       pendingImpressionCount,
       traitsText, valuesText, likesText, dislikesText, examplesText,
       send, stopGeneration, onEnter, onImageSelected, clearPendingImage, attachmentUrl, openImage,
       startEdit, cancelEdit, saveEdit, regenerate, switchRoute,
       switchRole, addNewRole, deleteRole, openSettings, closeSettings, saveAppSettings, savePersona,
-      exportData, importData, clearChat, clearMemories, deleteMemory, deleteState, deleteGrowth,
+      exportData, importData, clearChat, clearMemories, deleteMemory, deleteState, deleteGrowth, deleteMessage,
       cleanupMemories, restoreMemory, revertSelfNote,
       forceReflect, rebuildVectors, generateDiary, deleteJournal,
       getAvatarChar, showTimeDivider, formatTime, parseMessage, kindLabel, importanceLabel, statusLabel, selfKindLabel, safeSourceUrl
