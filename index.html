@@ -129,6 +129,7 @@ footer button{border:none;border-radius:20px;font-size:14px;font-weight:500;curs
 .memory-list{max-height:320px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding-right:2px}
 .memory-item,.state-item,.growth-item,.self-item{background:#fafafa;border:1px solid #eee;border-radius:10px;padding:9px 10px;display:flex;flex-direction:column;gap:4px}
 .action-btn.danger{color:#d70015}
+.plugin-mount{position:absolute;inset:0;z-index:4;pointer-events:none}
 .item-meta{font-size:10px;color:#999}
 .item-content{font-size:13px;color:#333;line-height:1.55;word-break:break-word}
 .item-actions{display:flex;gap:10px;justify-content:flex-end;align-items:center}
@@ -188,6 +189,13 @@ footer button{border:none;border-radius:20px;font-size:14px;font-weight:500;curs
         <label>记忆 / 摘要模型<input v-model="appSettings.auxModel" @change="saveAppSettings" placeholder="deepseek-chat"></label>
         <label class="check-row"><input type="checkbox" v-model="appSettings.webSearch" @change="saveAppSettings"> 允许联网搜索 / 阅读链接</label>
         <p class="hint">聊天和看图使用主模型；反思、记忆、摘要和印象使用更便宜的辅助模型。联网由模型自行判断，搜索和读链接在 DeepSeek 服务端完成。Key 只保存在本机，不会写入导出备份。</p>
+      </section>
+
+      <section>
+        <h4>主动消息</h4>
+        <label class="check-row"><input type="checkbox" v-model="appSettings.returnGreeting" @change="saveAppSettings"> 离开 20 分钟后回来，她主动说一句</label>
+        <label class="check-row"><input type="checkbox" v-model="appSettings.idleSpeak" @change="saveAppSettings"> 挂机 2 分钟，她自己接着说话</label>
+        <p class="hint">输入框有字时不会触发挂机；回来消息会在你发消息前被取消。</p>
       </section>
 
       <section>
@@ -291,6 +299,25 @@ footer button{border:none;border-radius:20px;font-size:14px;font-weight:500;curs
         </div>
         <button class="btn-danger" @click="deleteRole">彻底删除当前角色</button>
       </section>
+
+      <section>
+        <div class="section-head">
+          <h4>插件</h4>
+          <div class="mini-actions">
+            <button @click="pluginFile.click()">导入插件</button>
+          </div>
+        </div>
+        <input type="file" ref="pluginFile" accept=".js" style="display:none" @change="importPluginFile">
+        <p class="hint">插件是本地 JS 文件，内部调用 AiTalk.registerPlugin({...})。可以钩子改提示词、监听消息/挂机/回来事件，或挂载 UI。</p>
+        <div v-if="!pluginList.length" class="hint">还没有插件。</div>
+        <div v-for="p in pluginList" :key="p.id" class="state-item">
+          <div class="item-meta">{{ p.name }} · v{{ p.version }}<span v-if="!p.enabled"> · 已停用</span></div>
+          <div class="item-actions">
+            <button class="link-quiet" @click="togglePlugin(p.id)">{{ p.enabled ? '停用' : '启用' }}</button>
+            <button class="link-danger" @click="deletePlugin(p.id)">删除</button>
+          </div>
+        </div>
+      </section>
     </div>
   </div>
 
@@ -342,11 +369,13 @@ footer button{border:none;border-radius:20px;font-size:14px;font-weight:500;curs
     <div class="footer-main">
       <input type="file" ref="fileInput" accept="image/jpeg,image/png,image/webp,image/gif" style="display:none" @change="onImageSelected">
       <button class="icon-btn" @click="fileInput.click()" :disabled="loading || !!pendingImage" title="发送图片">🖼️</button>
-      <textarea v-model="input" placeholder="说点什么…" @keydown.enter.exact="onEnter" :disabled="loading || !isAppReady"></textarea>
+      <textarea v-model="input" placeholder="说点什么…" @keydown.enter.exact="onEnter" @input="onInputChange" :disabled="loading || !isAppReady"></textarea>
       <button v-if="loading" class="stop-btn" @click="stopGeneration">停止</button>
       <button v-else class="send-btn" @click="send" :disabled="loading || !isAppReady || (!input.trim() && !pendingImage)">发送</button>
     </div>
   </footer>
+
+  <div ref="pluginMount" class="plugin-mount"></div>
 
   <button v-if="!stickToBottom" class="jump-latest" @click="scrollToLatest(true)">↓ 回到最新</button>
 
@@ -382,6 +411,8 @@ createApp({
     const EMBED_DIM = 512;
     const QUERY_PREFIX = '为这个句子生成表示以用于检索相关文章：';
     const REFLECT_EVERY = 6;
+    const RETURN_GAP = 20 * 60 * 1000;
+    const IDLE_DELAY = 2 * 60 * 1000;
     const PLACEHOLDER = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
 
     const uid = (prefix) => prefix + '_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -447,7 +478,7 @@ createApp({
     const activeRoleId = ref(null);
     const activeRole = computed(() => roleList.value.find(r => r.id === activeRoleId.value) || null);
     const roleName = ref('');
-    const appSettings = ref({ apiKey: '', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', auxModel: 'deepseek-chat', webSearch: true });
+    const appSettings = ref({ apiKey: '', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', auxModel: 'deepseek-chat', webSearch: true, returnGreeting: true, idleSpeak: true });
 
     function emptyProfile(core) {
       return {
@@ -511,9 +542,20 @@ createApp({
     const stickToBottom = ref(true);
     const isLoadingOlder = ref(false);
     const HISTORY_PAGE = 30;
+    const pluginList = ref([]);
+    const activePlugins = ref([]);
+    const pluginMount = ref(null);
+    const pluginFile = ref(null);
 
     let loadingTimer = null;
     let activeAbort = null;
+    let returnTimer = null;
+    let idleTimer = null;
+    let idleRemaining = 0;
+    let idleStart = 0;
+    let idlePaused = false;
+    let autoAbort = null;
+    let autoMsgId = null;
     let extractor = null;
     let embedLoadPromise = null;
     let scrollScheduled = false;
@@ -732,6 +774,9 @@ createApp({
       isAppReady.value = true;
       await nextTick();
       toBottom();
+      loadPluginsFromStorage();
+      mountPlugins();
+      runPluginHook('onInit');
     }
 
     async function loadRoleData() {
@@ -1373,7 +1418,9 @@ createApp({
       }
       const dynamicContext = lean ? buildLeanDynamicContext() : buildDynamicContext(relevantMemories, activeSummary);
       api.push({ role: 'user', content: await buildFinalUserContent(current, dynamicContext) });
-      return api;
+      const finalApi = applyBeforePrompt(api);
+      applyAfterPrompt(finalApi);
+      return finalApi;
     }
 
     function friendlyError(err) {
@@ -1430,8 +1477,8 @@ createApp({
       const apiKey = (appSettings.value.apiKey || '').trim();
       if (!apiKey) throw new Error('请先在设置里填写 API Key');
       const baseUrl = (appSettings.value.baseUrl || 'https://api.deepseek.com').replace(/\/+$/, '');
-      const controller = new AbortController();
-      activeAbort = controller;
+      const controller = options.controller || new AbortController();
+      if (!options.controller) activeAbort = controller;
       const timeout = setTimeout(() => controller.abort(), 120000);
       try {
         const body = {
@@ -1612,6 +1659,10 @@ createApp({
         await saveMessages();
         scrollToLatest(false);
         if (appSettings.value.apiKey) setTimeout(() => { maybeReflect(false); }, 1200);
+        if (!assistant.error) {
+          runPluginHook('onAssistantReply', assistant);
+          scheduleIdle();
+        }
       }
     }
 
@@ -1620,6 +1671,9 @@ createApp({
       const text = input.value.trim();
       const img = pendingImage.value;
       if (!text && !img) return;
+
+      cancelReturnMessage();
+      cancelAuto();
 
       let attachment = null;
       if (img) {
@@ -1643,6 +1697,7 @@ createApp({
       loading.value = true;
       await saveMessages();
       toBottom();
+      runPluginHook('onUserSend', userMsg);
       await replyTo(aIdx);
     }
 
@@ -1653,6 +1708,242 @@ createApp({
     }
     function stopGeneration() {
       if (activeAbort) { try { activeAbort.abort(); } catch (e) {} }
+    }
+
+    // ---------- 自主消息（回来 / 挂机） ----------
+    async function buildAutonomousApiMessages(kind) {
+      const end = messages.value.length - 1;
+      if (end < 0) return [];
+      const segmentStart = segmentStartAt(end);
+      const start = Math.max(segmentStart, end - 19);
+      const api = [{ role: 'system', content: buildStableSystem({ includePrevious: false }) }];
+      for (let i = start; i <= end; i++) {
+        const m = messages.value[i];
+        if (!m || isBadHistoryMessage(m)) continue;
+        if (m.role === 'assistant' && !m.content) continue;
+        if (!m.content) continue;
+        api.push({ role: m.role, content: m.content });
+      }
+      const dynamic = buildDynamicContext([], '');
+      const note = kind === 'return'
+        ? '【系统：玩家现在回来了。】\n你看到玩家回来，自然地说一句。'
+        : '【系统：玩家有一会儿没说话了。】\n你自己接着刚才的话题说一句，自然一点。';
+      api.push({ role: 'user', content: `${dynamic}\n\n${note}` });
+      return applyBeforePrompt(api);
+    }
+
+    function cancelAuto() {
+      if (autoAbort) { try { autoAbort.abort(); } catch (e) {} }
+      if (autoMsgId) {
+        const idx = messages.value.findIndex(m => m.id === autoMsgId);
+        if (idx >= 0) messages.value.splice(idx, 1);
+        autoMsgId = null;
+        saveMessages();
+      }
+    }
+
+    async function autoSpeak(kind) {
+      if (loading.value || isReflecting.value) return;
+      if (!appSettings.value.apiKey || !messages.value.length) return;
+      if (document.visibilityState !== 'visible') return;
+      const controller = new AbortController();
+      autoAbort = controller;
+      let msg = null;
+      try {
+        const api = await buildAutonomousApiMessages(kind);
+        if (!api.length || controller.signal.aborted) return;
+        msg = { id: uid('msg'), role: 'assistant', content: '', timestamp: Date.now(), origin: 'auto', autoKind: kind, reality: 'actual', error: false, sources: [], attachments: [] };
+        messages.value.push(msg);
+        autoMsgId = msg.id;
+        await streamChat(api, (delta) => { msg.content += delta; scheduleScroll(); }, 300, null, { controller, disableTools: true });
+        if (!msg.content.trim()) throw new Error('empty');
+        msg.timestamp = Date.now();
+        await saveMessages();
+        runPluginHook(kind === 'return' ? 'onReturn' : 'onIdle', msg);
+      } catch (e) {
+        if (msg) {
+          const idx = messages.value.findIndex(m => m.id === msg.id);
+          if (idx >= 0) messages.value.splice(idx, 1);
+          await saveMessages();
+        }
+      } finally {
+        if (autoAbort === controller) autoAbort = null;
+        autoMsgId = null;
+      }
+    }
+
+    // ---------- 回来消息 ----------
+    function scheduleReturnMessage() {
+      if (!appSettings.value.returnGreeting) return;
+      cancelReturnMessage();
+      returnTimer = setTimeout(() => { returnTimer = null; autoSpeak('return'); }, 2500);
+    }
+    function cancelReturnMessage() {
+      if (returnTimer) { clearTimeout(returnTimer); returnTimer = null; }
+    }
+
+    // ---------- 挂机消息 ----------
+    function clearIdleTimer() {
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    }
+    function clearIdle() {
+      clearIdleTimer();
+      idlePaused = false;
+      idleRemaining = 0;
+    }
+    function scheduleIdle() {
+      if (!appSettings.value.idleSpeak) return;
+      clearIdle();
+      idleRemaining = IDLE_DELAY;
+      armIdle();
+    }
+    function armIdle() {
+      clearIdleTimer();
+      idleStart = Date.now();
+      idleTimer = setTimeout(() => { idleTimer = null; idleFire(); }, idleRemaining);
+    }
+    function pauseIdle() {
+      if (!idleTimer) return;
+      const elapsed = Date.now() - idleStart;
+      idleRemaining = Math.max(0, idleRemaining - elapsed);
+      clearIdleTimer();
+      idlePaused = true;
+    }
+    function resumeIdle() {
+      if (!idlePaused) return;
+      if (input.value.trim()) return;
+      if (document.visibilityState !== 'visible') return;
+      idlePaused = false;
+      armIdle();
+    }
+    async function idleFire() {
+      clearIdle();
+      await autoSpeak('idle');
+    }
+    function onInputChange() {
+      if (input.value.trim()) pauseIdle();
+      else resumeIdle();
+    }
+
+    // ---------- 插件系统 ----------
+    const PLUGIN_KEY = 'aitalk_plugins';
+
+    function pluginContext() {
+      return {
+        role: activeRole.value?.name || '',
+        settings: appSettings.value,
+        profile: profile.value,
+        messages: messages.value,
+        memories: memories.value,
+        journal: journal.value,
+        branches: branches.value,
+        helpers: { uid, notify, saveMessages, saveProfile, saveMemories, saveJournal, saveBranches },
+        state: { loading: loading.value, isReflecting: isReflecting.value }
+      };
+    }
+
+    function registerPlugin(p) {
+      if (!p || typeof p !== 'object' || !p.name) return;
+      activePlugins.value.push(p);
+    }
+    window.AiTalk = window.AiTalk || {};
+    window.AiTalk.registerPlugin = registerPlugin;
+
+    function runPluginHook(name, ...args) {
+      for (const p of activePlugins.value) {
+        if (typeof p[name] !== 'function') continue;
+        try { p[name](pluginContext(), ...args); } catch (e) { console.warn('插件钩子失败', p.name, name, e); }
+      }
+    }
+
+    function applyBeforePrompt(api) {
+      let out = api;
+      for (const p of activePlugins.value) {
+        if (typeof p.beforePrompt !== 'function') continue;
+        try {
+          const r = p.beforePrompt(pluginContext(), out);
+          if (Array.isArray(r)) out = r;
+        } catch (e) { console.warn('beforePrompt 失败', p.name, e); }
+      }
+      return out;
+    }
+
+    function applyAfterPrompt(api) {
+      runPluginHook('afterPrompt', api);
+    }
+
+    function loadPluginsFromStorage() {
+      let list = [];
+      try { list = JSON.parse(localStorage.getItem(PLUGIN_KEY) || '[]'); } catch (e) { list = []; }
+      pluginList.value = Array.isArray(list) ? list : [];
+      activePlugins.value = [];
+      for (const entry of pluginList.value) {
+        if (!entry || !entry.enabled || !entry.code) continue;
+        try { new Function('AiTalk', entry.code)(window.AiTalk); } catch (e) { console.warn('插件加载失败', entry.name || entry.id, e); }
+      }
+    }
+
+    function savePluginsToStorage() {
+      try { localStorage.setItem(PLUGIN_KEY, JSON.stringify(pluginList.value)); } catch (e) {}
+    }
+
+    async function importPluginFile(e) {
+      const file = e.target && e.target.files && e.target.files[0];
+      if (e.target) e.target.value = '';
+      if (!file) return;
+      const code = await file.text();
+      const before = activePlugins.value.length;
+      try {
+        new Function('AiTalk', code)(window.AiTalk);
+      } catch (err) {
+        notify('插件加载失败：' + (err && err.message ? err.message : err));
+        return;
+      }
+      const added = activePlugins.value.slice(before);
+      if (!added.length) { notify('没有找到插件定义'); return; }
+      for (const p of added) {
+        pluginList.value.push({ id: uid('plg'), name: p.name || '未命名插件', version: p.version || '1.0.0', code, enabled: true });
+      }
+      savePluginsToStorage();
+      mountPlugins();
+      runPluginHook('onInit');
+      notify('插件已导入');
+    }
+
+    async function togglePlugin(id) {
+      const entry = pluginList.value.find(x => x.id === id);
+      if (!entry) return;
+      entry.enabled = !entry.enabled;
+      savePluginsToStorage();
+      loadPluginsFromStorage();
+      mountPlugins();
+      runPluginHook('onInit');
+    }
+
+    async function deletePlugin(id) {
+      if (!confirm('删除这个插件？')) return;
+      pluginList.value = pluginList.value.filter(x => x.id !== id);
+      savePluginsToStorage();
+      loadPluginsFromStorage();
+      mountPlugins();
+      runPluginHook('onInit');
+      notify('已删除');
+    }
+
+    let pluginCleanups = [];
+    function mountPlugins() {
+      for (const fn of pluginCleanups) { try { fn(); } catch (e) {} }
+      pluginCleanups = [];
+      const el = pluginMount.value;
+      if (!el) return;
+      el.innerHTML = '';
+      for (const p of activePlugins.value) {
+        if (typeof p.mount !== 'function') continue;
+        try {
+          const cleanup = p.mount(el) || (() => {});
+          pluginCleanups.push(cleanup);
+        } catch (e) { console.warn('插件 mount 失败', p.name, e); }
+      }
     }
 
     async function maybeReflect(force = false) {
@@ -2269,8 +2560,16 @@ createApp({
     function handleVisibility() {
       if (document.visibilityState === 'hidden') {
         profile.value.meta.lastActiveAt = Date.now();
+        pauseIdle();
+        cancelReturnMessage();
         saveProfile(); saveMessages(); saveMemories();
       } else {
+        const gap = Date.now() - (profile.value.meta.lastActiveAt || Date.now());
+        if (gap >= RETURN_GAP && messages.value.length && appSettings.value.apiKey) {
+          scheduleReturnMessage();
+          profile.value.meta.lastActiveAt = Date.now();
+        }
+        resumeIdle();
         if (appSettings.value.apiKey && messages.value.length && !loading.value) {
           setTimeout(() => { maybeReflect(false); }, 800);
         }
@@ -2286,6 +2585,10 @@ createApp({
       saveProfile(); saveMessages(); saveMemories();
       revokeAllAttachmentUrls();
       stopLoadingText();
+      cancelReturnMessage();
+      clearIdle();
+      cancelAuto();
+      for (const fn of pluginCleanups) { try { fn(); } catch (e) {} }
       if (activeAbort) { try { activeAbort.abort(); } catch (e) {} }
       document.removeEventListener('visibilitychange', handleVisibility);
     });
@@ -2295,15 +2598,15 @@ createApp({
       showSidebar, showSettings, showDiary, isAppReady, loading, loadingText, input, pendingImage, fileInput, importFile, listEl,
       visibleStartIndex, stickToBottom, isLoadingOlder, onMainScroll, loadOlder, scrollToLatest,
       editingIndex, editInput, isGeneratingDiary, isReflecting, isRebuilding, isCleaning, toast, needsRebuildCount,
-      activeSelfNotes,
+      activeSelfNotes, pluginList, pluginMount, pluginFile,
       pendingImpressionCount,
       traitsText, valuesText, likesText, dislikesText, examplesText,
-      send, stopGeneration, onEnter, onImageSelected, clearPendingImage, attachmentUrl, openImage,
+      send, stopGeneration, onEnter, onInputChange, onImageSelected, clearPendingImage, attachmentUrl, openImage,
       startEdit, cancelEdit, saveEdit, regenerate, switchRoute,
       switchRole, addNewRole, deleteRole, openSettings, closeSettings, saveAppSettings, savePersona,
       exportData, importData, clearChat, clearMemories, deleteMemory, deleteState, deleteGrowth, deleteMessage,
       cleanupMemories, restoreMemory, revertSelfNote,
-      forceReflect, rebuildVectors, generateDiary, deleteJournal,
+      forceReflect, rebuildVectors, generateDiary, deleteJournal, importPluginFile, togglePlugin, deletePlugin,
       getAvatarChar, showTimeDivider, formatTime, parseMessage, kindLabel, importanceLabel, statusLabel, selfKindLabel, safeSourceUrl
     };
   }
