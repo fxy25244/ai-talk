@@ -130,6 +130,10 @@ footer button{border:none;border-radius:20px;font-size:14px;font-weight:500;curs
 .memory-item,.state-item,.growth-item,.self-item{background:#fafafa;border:1px solid #eee;border-radius:10px;padding:9px 10px;display:flex;flex-direction:column;gap:4px}
 .action-btn.danger{color:#d70015}
 .plugin-mount{position:absolute;inset:0;z-index:4;pointer-events:none}
+.plugin-settings{display:flex;flex-direction:column;gap:6px;margin-top:6px}
+.plugin-setting{display:flex;align-items:center;gap:8px;font-size:12px;color:#555}
+.plugin-setting span{flex:0 0 auto}
+.plugin-setting input[type="text"],.plugin-setting input[type="number"],.plugin-setting select{flex:1;padding:5px 7px;border:1px solid #ddd;border-radius:7px;font-size:12px;background:#fff;color:#111}
 .item-meta{font-size:10px;color:#999}
 .item-content{font-size:13px;color:#333;line-height:1.55;word-break:break-word}
 .item-actions{display:flex;gap:10px;justify-content:flex-end;align-items:center}
@@ -312,6 +316,17 @@ footer button{border:none;border-radius:20px;font-size:14px;font-weight:500;curs
         <div v-if="!pluginList.length" class="hint">还没有插件。</div>
         <div v-for="p in pluginList" :key="p.id" class="state-item">
           <div class="item-meta">{{ p.name }} · v{{ p.version }}<span v-if="!p.enabled"> · 已停用</span></div>
+          <div v-if="p.settings && p.settings.length" class="plugin-settings">
+            <label v-for="s in p.settings" :key="s.key" class="plugin-setting">
+              <span>{{ s.label || s.key }}</span>
+              <input v-if="s.type === 'boolean'" type="checkbox" v-model="p.config[s.key]" @change="setPluginConfig(p.id, s.key, p.config[s.key])">
+              <select v-else-if="s.type === 'select'" v-model="p.config[s.key]" @change="setPluginConfig(p.id, s.key, p.config[s.key])">
+                <option v-for="o in s.options" :key="o.value !== undefined ? o.value : o" :value="o.value !== undefined ? o.value : o">{{ o.label !== undefined ? o.label : o }}</option>
+              </select>
+              <input v-else-if="s.type === 'number'" type="number" v-model.number="p.config[s.key]" @change="setPluginConfig(p.id, s.key, p.config[s.key])">
+              <input v-else type="text" v-model="p.config[s.key]" @change="setPluginConfig(p.id, s.key, p.config[s.key])">
+            </label>
+          </div>
           <div class="item-actions">
             <button class="link-quiet" @click="togglePlugin(p.id)">{{ p.enabled ? '停用' : '启用' }}</button>
             <button class="link-danger" @click="deletePlugin(p.id)">删除</button>
@@ -1711,7 +1726,7 @@ createApp({
     }
 
     // ---------- 自主消息（回来 / 挂机） ----------
-    async function buildAutonomousApiMessages(kind) {
+    async function buildAutonomousApiMessages(kind, note) {
       const end = messages.value.length - 1;
       if (end < 0) return [];
       const segmentStart = segmentStartAt(end);
@@ -1725,10 +1740,12 @@ createApp({
         api.push({ role: m.role, content: m.content });
       }
       const dynamic = buildDynamicContext([], '');
-      const note = kind === 'return'
+      const finalNote = note || (kind === 'return'
         ? '【系统：玩家现在回来了。】\n你看到玩家回来，自然地说一句。'
-        : '【系统：玩家有一会儿没说话了。】\n你自己接着刚才的话题说一句，自然一点。';
-      api.push({ role: 'user', content: `${dynamic}\n\n${note}` });
+        : kind === 'idle'
+          ? '【系统：玩家有一会儿没说话了。】\n你自己接着刚才的话题说一句，自然一点。'
+          : '【系统：这是你主动想说的一句话。】\n自然一点，不要解释你为什么开口。');
+      api.push({ role: 'user', content: `${dynamic}\n\n${finalNote}` });
       return applyBeforePrompt(api);
     }
 
@@ -1742,15 +1759,16 @@ createApp({
       }
     }
 
-    async function autoSpeak(kind) {
+    async function autoSpeak(kind, note) {
       if (loading.value || isReflecting.value) return;
       if (!appSettings.value.apiKey || !messages.value.length) return;
       if (document.visibilityState !== 'visible') return;
+      if (autoAbort) return;
       const controller = new AbortController();
       autoAbort = controller;
       let msg = null;
       try {
-        const api = await buildAutonomousApiMessages(kind);
+        const api = await buildAutonomousApiMessages(kind, note);
         if (!api.length || controller.signal.aborted) return;
         msg = { id: uid('msg'), role: 'assistant', content: '', timestamp: Date.now(), origin: 'auto', autoKind: kind, reality: 'actual', error: false, sources: [], attachments: [] };
         messages.value.push(msg);
@@ -1759,7 +1777,9 @@ createApp({
         if (!msg.content.trim()) throw new Error('empty');
         msg.timestamp = Date.now();
         await saveMessages();
-        runPluginHook(kind === 'return' ? 'onReturn' : 'onIdle', msg);
+        if (kind === 'return') runPluginHook('onReturn', msg);
+        else if (kind === 'idle') runPluginHook('onIdle', msg);
+        else if (kind === 'plugin') runPluginHook('onPluginSpeak', msg);
       } catch (e) {
         if (msg) {
           const idx = messages.value.findIndex(m => m.id === msg.id);
@@ -1770,6 +1790,15 @@ createApp({
         if (autoAbort === controller) autoAbort = null;
         autoMsgId = null;
       }
+    }
+
+    function pluginSpeak(note, options = {}) {
+      const text = String(note || '').trim() || undefined;
+      const run = () => autoSpeak('plugin', text);
+      if (options.delay) {
+        return new Promise(resolve => setTimeout(() => resolve(run()), options.delay));
+      }
+      return run();
     }
 
     // ---------- 回来消息 ----------
@@ -1827,8 +1856,23 @@ createApp({
 
     // ---------- 插件系统 ----------
     const PLUGIN_KEY = 'aitalk_plugins';
+    let loadingEntryId = null;
 
-    function pluginContext() {
+    function defaultSettingValue(s) {
+      if (!s) return '';
+      if (s.default !== undefined) return s.default;
+      if (s.type === 'boolean') return false;
+      if (s.type === 'number') return 0;
+      if (s.type === 'select') return (Array.isArray(s.options) && s.options[0] && s.options[0].value !== undefined ? s.options[0].value : (Array.isArray(s.options) ? s.options[0] : ''));
+      return '';
+    }
+
+    function getPluginConfig(p) {
+      const entry = pluginList.value.find(x => x.id === p.__entryId);
+      return (entry && entry.config) || {};
+    }
+
+    function pluginContext(config) {
       return {
         role: activeRole.value?.name || '',
         settings: appSettings.value,
@@ -1837,13 +1881,16 @@ createApp({
         memories: memories.value,
         journal: journal.value,
         branches: branches.value,
-        helpers: { uid, notify, saveMessages, saveProfile, saveMemories, saveJournal, saveBranches },
+        config: config || {},
+        helpers: { uid, notify, saveMessages, saveProfile, saveMemories, saveJournal, saveBranches, speak: pluginSpeak },
         state: { loading: loading.value, isReflecting: isReflecting.value }
       };
     }
 
     function registerPlugin(p) {
       if (!p || typeof p !== 'object' || !p.name) return;
+      p.__entryId = loadingEntryId;
+      p.settings = Array.isArray(p.settings) ? p.settings : [];
       activePlugins.value.push(p);
     }
     window.AiTalk = window.AiTalk || {};
@@ -1852,7 +1899,7 @@ createApp({
     function runPluginHook(name, ...args) {
       for (const p of activePlugins.value) {
         if (typeof p[name] !== 'function') continue;
-        try { p[name](pluginContext(), ...args); } catch (e) { console.warn('插件钩子失败', p.name, name, e); }
+        try { p[name](pluginContext(getPluginConfig(p)), ...args); } catch (e) { console.warn('插件钩子失败', p.name, name, e); }
       }
     }
 
@@ -1861,7 +1908,7 @@ createApp({
       for (const p of activePlugins.value) {
         if (typeof p.beforePrompt !== 'function') continue;
         try {
-          const r = p.beforePrompt(pluginContext(), out);
+          const r = p.beforePrompt(pluginContext(getPluginConfig(p)), out);
           if (Array.isArray(r)) out = r;
         } catch (e) { console.warn('beforePrompt 失败', p.name, e); }
       }
@@ -1872,19 +1919,40 @@ createApp({
       runPluginHook('afterPrompt', api);
     }
 
+    function normalizePluginEntry(entry) {
+      if (!entry) return entry;
+      entry.settings = Array.isArray(entry.settings) ? entry.settings : [];
+      entry.config = entry.config && typeof entry.config === 'object' ? entry.config : {};
+      for (const s of entry.settings) {
+        if (!s || !s.key) continue;
+        if (!(s.key in entry.config)) entry.config[s.key] = defaultSettingValue(s);
+      }
+      return entry;
+    }
+
     function loadPluginsFromStorage() {
       let list = [];
       try { list = JSON.parse(localStorage.getItem(PLUGIN_KEY) || '[]'); } catch (e) { list = []; }
-      pluginList.value = Array.isArray(list) ? list : [];
+      pluginList.value = (Array.isArray(list) ? list : []).map(normalizePluginEntry);
       activePlugins.value = [];
       for (const entry of pluginList.value) {
         if (!entry || !entry.enabled || !entry.code) continue;
+        loadingEntryId = entry.id;
         try { new Function('AiTalk', entry.code)(window.AiTalk); } catch (e) { console.warn('插件加载失败', entry.name || entry.id, e); }
       }
+      loadingEntryId = null;
     }
 
     function savePluginsToStorage() {
       try { localStorage.setItem(PLUGIN_KEY, JSON.stringify(pluginList.value)); } catch (e) {}
+    }
+
+    function buildDefaultConfig(settings) {
+      const cfg = {};
+      for (const s of (Array.isArray(settings) ? settings : [])) {
+        if (s && s.key) cfg[s.key] = defaultSettingValue(s);
+      }
+      return cfg;
     }
 
     async function importPluginFile(e) {
@@ -1893,18 +1961,30 @@ createApp({
       if (!file) return;
       const code = await file.text();
       const before = activePlugins.value.length;
+      loadingEntryId = '__import__';
       try {
         new Function('AiTalk', code)(window.AiTalk);
       } catch (err) {
+        loadingEntryId = null;
         notify('插件加载失败：' + (err && err.message ? err.message : err));
         return;
       }
+      loadingEntryId = null;
       const added = activePlugins.value.slice(before);
       if (!added.length) { notify('没有找到插件定义'); return; }
       for (const p of added) {
-        pluginList.value.push({ id: uid('plg'), name: p.name || '未命名插件', version: p.version || '1.0.0', code, enabled: true });
+        pluginList.value.push({
+          id: uid('plg'),
+          name: p.name || '未命名插件',
+          version: p.version || '1.0.0',
+          code,
+          enabled: true,
+          settings: p.settings || [],
+          config: buildDefaultConfig(p.settings || [])
+        });
       }
       savePluginsToStorage();
+      loadPluginsFromStorage();
       mountPlugins();
       runPluginHook('onInit');
       notify('插件已导入');
@@ -1930,6 +2010,14 @@ createApp({
       notify('已删除');
     }
 
+    function setPluginConfig(id, key, value) {
+      const entry = pluginList.value.find(x => x.id === id);
+      if (!entry) return;
+      entry.config = entry.config || {};
+      entry.config[key] = value;
+      savePluginsToStorage();
+    }
+
     let pluginCleanups = [];
     function mountPlugins() {
       for (const fn of pluginCleanups) { try { fn(); } catch (e) {} }
@@ -1940,7 +2028,7 @@ createApp({
       for (const p of activePlugins.value) {
         if (typeof p.mount !== 'function') continue;
         try {
-          const cleanup = p.mount(el) || (() => {});
+          const cleanup = p.mount(el, pluginContext(getPluginConfig(p))) || (() => {});
           pluginCleanups.push(cleanup);
         } catch (e) { console.warn('插件 mount 失败', p.name, e); }
       }
@@ -2606,7 +2694,7 @@ createApp({
       switchRole, addNewRole, deleteRole, openSettings, closeSettings, saveAppSettings, savePersona,
       exportData, importData, clearChat, clearMemories, deleteMemory, deleteState, deleteGrowth, deleteMessage,
       cleanupMemories, restoreMemory, revertSelfNote,
-      forceReflect, rebuildVectors, generateDiary, deleteJournal, importPluginFile, togglePlugin, deletePlugin,
+      forceReflect, rebuildVectors, generateDiary, deleteJournal, importPluginFile, togglePlugin, deletePlugin, setPluginConfig,
       getAvatarChar, showTimeDivider, formatTime, parseMessage, kindLabel, importanceLabel, statusLabel, selfKindLabel, safeSourceUrl
     };
   }
