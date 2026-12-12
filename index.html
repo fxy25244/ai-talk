@@ -15,10 +15,10 @@
   _ts.type = 'module';
   _ts.innerHTML = `
     try {
-      import { pipeline, env } from "https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2/dist/transformers.min.js";
-      env.remoteHost = "https://hf-mirror.com";
-      env.allowLocalModels = false;
-      window.TransformersPipeline = pipeline;
+      const mod = await import("https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2/dist/transformers.min.js");
+      mod.env.remoteHost = "https://hf-mirror.com";
+      mod.env.allowLocalModels = false;
+      window.TransformersPipeline = mod.pipeline;
     } catch (e) { console.warn('向量模型脚本加载失败', e); }
   `;
   document.head.appendChild(_ts);
@@ -111,7 +111,12 @@ footer button{border:none;border-radius:20px;font-size:14px;font-weight:500;curs
 .settings section{background:#fff;border:1px solid #ececec;border-radius:14px;padding:14px;display:flex;flex-direction:column;gap:10px}
 .settings h4{font-size:14px;color:#111;font-weight:600;display:flex;align-items:center;gap:6px}
 .settings label{display:flex;flex-direction:column;gap:5px;font-size:12px;color:#666}
-.settings input,.settings textarea{padding:10px;border:1px solid #ddd;border-radius:9px;font-size:14px;font-family:inherit;background:#fff;color:#111}
+.settings input,.settings textarea,.settings select{padding:10px;border:1px solid #ddd;border-radius:9px;font-size:14px;font-family:inherit;background:#fff;color:#111}
+.settings select{appearance:none;-webkit-appearance:none;background-image:linear-gradient(45deg,transparent 50%,#888 50%),linear-gradient(135deg,#888 50%,transparent 50%);background-position:calc(100% - 18px) 19px,calc(100% - 13px) 19px;background-size:5px 5px,5px 5px;background-repeat:no-repeat;padding-right:32px}
+.settings .provider-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.settings .provider-actions button{background:#f2f4f7;color:#333;border:1px solid #e0e0e0;border-radius:9px;padding:8px 12px;font-size:12px;font-weight:600;cursor:pointer}
+.settings .provider-actions button:disabled{opacity:.5;cursor:default}
+.settings .provider-actions .hint{flex:1;min-width:140px}
 .settings textarea{min-height:120px;resize:vertical;line-height:1.55}
 .settings .two-col{display:flex;gap:8px}
 .settings .two-col label{flex:1;min-width:0}
@@ -187,19 +192,45 @@ footer button{border:none;border-radius:20px;font-size:14px;font-weight:500;curs
     <div class="settings-head"><h3>设置</h3><button @click="closeSettings">完成</button></div>
     <div class="settings-body">
       <section>
-        <h4>API</h4>
-        <label>DeepSeek API Key<input v-model="appSettings.apiKey" @change="saveAppSettings" type="password" placeholder="sk-..."></label>
-        <label>模型<input v-model="appSettings.model" @change="saveAppSettings" placeholder="deepseek-flash"></label>
-        <label>记忆 / 摘要模型<input v-model="appSettings.auxModel" @change="saveAppSettings" placeholder="deepseek-chat"></label>
-        <label class="check-row"><input type="checkbox" v-model="appSettings.webSearch" @change="saveAppSettings"> 允许联网搜索 / 阅读链接</label>
-        <p class="hint">聊天和看图使用主模型；反思、记忆、摘要和印象使用更便宜的辅助模型。联网由模型自行判断，搜索和读链接在 DeepSeek 服务端完成。Key 只保存在本机，不会写入导出备份。</p>
+        <h4>模型 / API</h4>
+        <label>服务商
+          <select :value="appSettings.provider" @change="onProviderChange($event.target.value)">
+            <option v-for="p in providerPresets" :key="p.id" :value="p.id">{{ p.label }}</option>
+          </select>
+        </label>
+        <label>接口地址（Base URL）<input v-model="appSettings.baseUrl" @change="onBaseUrlChange" placeholder="https://api.deepseek.com"></label>
+        <label>{{ providerKeyLabel }}<input v-model="appSettings.apiKey" @change="onApiKeyChange" type="password" :placeholder="providerKeyPlaceholder"></label>
+        <label>主模型（默认）
+          <input v-model="appSettings.model" @change="saveAppSettings" list="model-options" :placeholder="providerModelPlaceholder">
+        </label>
+        <label>辅助模型（默认）
+          <input v-model="appSettings.auxModel" @change="saveAppSettings" list="model-options" :placeholder="providerAuxPlaceholder">
+        </label>
+        <datalist id="model-options"><option v-for="m in availableModels" :key="m" :value="m"></option></datalist>
+        <div class="provider-actions">
+          <button @click="loadModelList" :disabled="isLoadingModels">{{ isLoadingModels ? '获取中…' : '获取模型列表' }}</button>
+          <button @click="testConnection" :disabled="isTesting">{{ isTesting ? '测试中…' : '测试连接' }}</button>
+          <span v-if="modelListHint" class="hint">{{ modelListHint }}</span>
+        </div>
+        <label class="check-row"><input type="checkbox" v-model="appSettings.webSearch" @change="saveAppSettings" :disabled="!providerSupportsWebSearch"> 允许联网搜索 / 阅读链接</label>
+        <p class="hint">{{ providerHint }}</p>
+        <p class="hint">主模型管聊天和看图；辅助模型管反思、记忆、摘要和印象。Key 只保存在本机，不会写入导出备份。切换服务商时，各家的 Key 和模型会分别记住。</p>
+      </section>
+
+      <section>
+        <h4>各模块使用哪个模型</h4>
+        <p class="hint">每个用 AI 生成内容的模块都能单独指定模型；留空就跟随上面的默认模型。模型名要属于当前服务商（可以点“获取模型列表”再挑）。</p>
+        <label v-for="row in moduleModelRows" :key="row.key">{{ row.label }}
+          <input v-model="appSettings.moduleModels[row.key]" @change="saveAppSettings" list="model-options" :placeholder="row.placeholder">
+        </label>
+        <p class="hint">联网搜索只作用于「聊天」：DeepSeek 和千问由服务端联网，其它服务商会忽略联网开关。想让某个模块查资料，把它的模型换成当前服务商里支持联网的模型即可。</p>
       </section>
 
       <section>
         <h4>主动消息</h4>
-        <label class="check-row"><input type="checkbox" v-model="appSettings.returnGreeting" @change="saveAppSettings"> 离开 20 分钟后回来，她主动说一句</label>
+        <label class="check-row"><input type="checkbox" v-model="appSettings.returnGreeting" @change="saveAppSettings"> 每次打开 App，她主动说一句</label>
         <label class="check-row"><input type="checkbox" v-model="appSettings.idleSpeak" @change="saveAppSettings"> 挂机 2 分钟，她自己接着说话</label>
-        <p class="hint">输入框有字时不会触发挂机；回来消息会在你发消息前被取消。</p>
+        <p class="hint">每次打开 App 都会说一句；在 App 里刷新页面、重新加载不会重复触发。离开超过 20 分钟再切回来也会说一句。输入框有字时不会触发挂机，问候会在你发消息前被取消。</p>
       </section>
 
       <section>
@@ -427,6 +458,7 @@ createApp({
     const QUERY_PREFIX = '为这个句子生成表示以用于检索相关文章：';
     const REFLECT_EVERY = 6;
     const RETURN_GAP = 20 * 60 * 1000;
+    const SESSION_FLAG = 'aitalk_session_open';
     const IDLE_DELAY = 2 * 60 * 1000;
     const PLACEHOLDER = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
 
@@ -493,7 +525,246 @@ createApp({
     const activeRoleId = ref(null);
     const activeRole = computed(() => roleList.value.find(r => r.id === activeRoleId.value) || null);
     const roleName = ref('');
-    const appSettings = ref({ apiKey: '', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', auxModel: 'deepseek-chat', webSearch: true, returnGreeting: true, idleSpeak: true });
+    // 各家服务商都按 OpenAI 兼容协议接入，这里只是常用的预设，填错也可以手动改。
+    const PROVIDER_PRESETS = [
+      {
+        id: 'deepseek', label: 'DeepSeek',
+        baseUrl: 'https://api.deepseek.com',
+        models: ['deepseek-flash', 'deepseek-chat', 'deepseek-reasoner'],
+        defaultModel: 'deepseek-flash', defaultAuxModel: 'deepseek-chat',
+        keyLabel: 'DeepSeek API Key', keyPlaceholder: 'sk-...',
+        webSearch: 'deepseek',
+        hint: '联网由 DeepSeek 服务端完成，搜索和读链接都在服务端运行。'
+      },
+      {
+        id: 'qwen', label: '通义千问（阿里云百炼）',
+        baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        models: ['qwen-plus', 'qwen-turbo', 'qwen-max', 'qwen-long', 'qwen3-max', 'qwen2.5-72b-instruct', 'qwen-vl-max', 'qwen-vl-plus'],
+        defaultModel: 'qwen-plus', defaultAuxModel: 'qwen-turbo',
+        keyLabel: '百炼 API Key', keyPlaceholder: 'sk-...',
+        webSearch: 'qwen',
+        hint: '千问走百炼的兼容模式，打开联网后由百炼服务端检索。要发图片请选 qwen-vl 系列模型。'
+      },
+      {
+        id: 'moonshot', label: 'Kimi（月之暗面）',
+        baseUrl: 'https://api.moonshot.cn/v1',
+        models: ['kimi-k2-0905-preview', 'kimi-k2-turbo-preview', 'kimi-latest', 'moonshot-v1-8k', 'moonshot-v1-32k', 'moonshot-v1-128k', 'moonshot-v1-8k-vision-preview'],
+        defaultModel: 'kimi-latest', defaultAuxModel: 'moonshot-v1-8k',
+        keyLabel: 'Kimi API Key', keyPlaceholder: 'sk-...',
+        webSearch: '',
+        hint: 'Kimi 不提供浏览器端内置联网，联网开关对它不生效。'
+      },
+      {
+        id: 'openai', label: 'OpenAI',
+        baseUrl: 'https://api.openai.com/v1',
+        models: ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini', 'gpt-4.1', 'o4-mini'],
+        defaultModel: 'gpt-4o-mini', defaultAuxModel: 'gpt-4o-mini',
+        keyLabel: 'OpenAI API Key', keyPlaceholder: 'sk-...',
+        webSearch: '',
+        hint: 'OpenAI 没有浏览器端的内置联网，联网开关对它不生效。'
+      },
+      {
+        id: 'openrouter', label: 'OpenRouter（聚合）',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        models: ['openai/gpt-4o-mini', 'qwen/qwen3-235b-a22b', 'google/gemini-2.5-flash', 'anthropic/claude-sonnet-4', 'deepseek/deepseek-chat'],
+        defaultModel: 'openai/gpt-4o-mini', defaultAuxModel: 'openai/gpt-4o-mini',
+        keyLabel: 'OpenRouter API Key', keyPlaceholder: 'sk-or-...',
+        webSearch: '',
+        hint: 'OpenRouter 一个 Key 可以用很多家的模型，先点“获取模型列表”再挑。模型名形如 qwen/qwen3-235b-a22b。'
+      },
+      {
+        id: 'siliconflow', label: '硅基流动 SiliconFlow',
+        baseUrl: 'https://api.siliconflow.cn/v1',
+        models: ['deepseek-ai/DeepSeek-V3', 'Qwen/Qwen2.5-72B-Instruct', 'Qwen/Qwen3-8B', 'moonshotai/Kimi-K2-Instruct'],
+        defaultModel: 'Qwen/Qwen2.5-72B-Instruct', defaultAuxModel: 'Qwen/Qwen3-8B',
+        keyLabel: 'SiliconFlow API Key', keyPlaceholder: 'sk-...',
+        webSearch: '',
+        hint: '硅基流动有很多开源模型，模型名用“获取模型列表”拉取最省事。'
+      },
+      {
+        id: 'zhipu', label: '智谱 GLM',
+        baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+        models: ['glm-4-flash', 'glm-4.5', 'glm-4-plus', 'glm-4v-plus'],
+        defaultModel: 'glm-4-flash', defaultAuxModel: 'glm-4-flash',
+        keyLabel: '智谱 API Key', keyPlaceholder: '...',
+        webSearch: '',
+        hint: '智谱的兼容接口；看图请选 glm-4v 系列。'
+      },
+      {
+        id: 'custom', label: '自定义（OpenAI 兼容）',
+        baseUrl: '',
+        models: [],
+        defaultModel: '', defaultAuxModel: '',
+        keyLabel: 'API Key', keyPlaceholder: '没有 Key 可留空（仅本机服务）',
+        webSearch: '',
+        hint: '任何 OpenAI 兼容接口都能填：自建中转站、Ollama（http://localhost:11434/v1）、LM Studio 等。本地服务不填 Key 也能用。'
+      }
+    ];
+    const appSettings = ref({
+      provider: 'deepseek',
+      baseUrl: 'https://api.deepseek.com',
+      apiKey: '',
+      model: 'deepseek-flash',
+      auxModel: 'deepseek-chat',
+      modelList: [],
+      providerState: {},
+      moduleModels: {},
+      webSearch: true,
+      returnGreeting: true,
+      idleSpeak: true
+    });
+
+    const providerPresets = PROVIDER_PRESETS;
+    const getProviderPreset = (id) => PROVIDER_PRESETS.find(p => p.id === id) || PROVIDER_PRESETS[0];
+    const provider = computed(() => getProviderPreset(appSettings.value.provider));
+    const providerKeyLabel = computed(() => provider.value.keyLabel || 'API Key');
+    const providerKeyPlaceholder = computed(() => provider.value.keyPlaceholder || 'sk-...');
+    const providerModelPlaceholder = computed(() => provider.value.defaultModel || '模型名');
+    const providerAuxPlaceholder = computed(() => provider.value.defaultAuxModel || '模型名');
+    const providerHint = computed(() => provider.value.hint || '');
+    const providerSupportsWebSearch = computed(() => !!provider.value.webSearch);
+    const availableModels = computed(() => {
+      const list = [...(provider.value.models || []), ...(Array.isArray(appSettings.value.modelList) ? appSettings.value.modelList : [])];
+      return [...new Set(list.filter(Boolean))];
+    });
+    // 所有需要 AI 生成内容的地方，都可以单独指定模型；留空则跟随主模型 / 辅助模型。
+    const AI_MODULES = [
+      { key: 'chat', label: '聊天与主动说话', follow: 'model', note: '日常对话、回来/挂机时说的一句' },
+      { key: 'summary', label: '对话摘要与压缩', follow: 'aux', note: '上下文太长时概括旧对话' },
+      { key: 'reflect', label: '记忆与反思', follow: 'aux', note: '整理记忆、状态、印象、自我认识' },
+      { key: 'diary', label: '手记', follow: 'model', note: '写角色日记' }
+    ];
+    const moduleModelRows = computed(() => AI_MODULES.map(m => {
+      const fallback = m.follow === 'aux'
+        ? (appSettings.value.auxModel || appSettings.value.model || provider.value.defaultAuxModel || '')
+        : (appSettings.value.model || provider.value.defaultModel || '');
+      return { ...m, placeholder: fallback ? ('跟随：' + fallback) : '跟随默认模型' };
+    }));
+    function modelFor(key) {
+      const custom = String((appSettings.value.moduleModels || {})[key] || '').trim();
+      if (custom) return custom;
+      const mod = AI_MODULES.find(m => m.key === key);
+      if (mod && mod.follow === 'aux') return appSettings.value.auxModel || appSettings.value.model || provider.value.defaultAuxModel || '';
+      return appSettings.value.model || provider.value.defaultModel || '';
+    }
+    const isLoadingModels = ref(false);
+    const isTesting = ref(false);
+    const modelListHint = ref('');
+
+    function normalizeBaseUrl(raw) {
+      return String(raw || '').trim().replace(/\/+$/, '');
+    }
+    // 空 Key 只允许本机服务，避免误以为已经在用云端模型。
+    function currentApiKey() {
+      const key = String(appSettings.value.apiKey || '').trim();
+      if (key) return key;
+      if (/^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)([:\/]|$)/i.test(appSettings.value.baseUrl || '')) return 'local';
+      return '';
+    }
+    function apiBaseUrl() {
+      const url = normalizeBaseUrl(appSettings.value.baseUrl);
+      if (!url) throw new Error('请先在设置里填写接口地址（Base URL）');
+      return url;
+    }
+    function providerHeaders(apiKey) {
+      const headers = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey };
+      if (appSettings.value.provider === 'openrouter') {
+        headers['HTTP-Referer'] = location.origin || 'https://aitalk.local';
+        headers['X-Title'] = 'aitalk';
+      }
+      return headers;
+    }
+    function rememberProviderState() {
+      const s = appSettings.value;
+      s.providerState = (s.providerState && typeof s.providerState === 'object') ? s.providerState : {};
+      if (!s.provider) return;
+      s.providerState[s.provider] = {
+        baseUrl: normalizeBaseUrl(s.baseUrl),
+        model: s.model,
+        auxModel: s.auxModel,
+        moduleModels: { ...(s.moduleModels || {}) },
+        apiKey: s.apiKey,
+        models: Array.isArray(s.modelList) ? s.modelList : []
+      };
+    }
+    function onProviderChange(id) {
+      const s = appSettings.value;
+      if (!id || s.provider === id) return;
+      rememberProviderState();
+      const preset = getProviderPreset(id);
+      const saved = (s.providerState || {})[id] || null;
+      s.provider = id;
+      s.baseUrl = saved?.baseUrl || preset.baseUrl || '';
+      s.model = saved?.model || preset.defaultModel || '';
+      s.auxModel = saved?.auxModel || preset.defaultAuxModel || '';
+      s.moduleModels = (saved && saved.moduleModels && typeof saved.moduleModels === 'object') ? { ...saved.moduleModels } : {};
+      s.apiKey = saved?.apiKey || '';
+      s.modelList = Array.isArray(saved?.models) ? saved.models : [];
+      modelListHint.value = '';
+      saveAppSettings();
+    }
+    async function onBaseUrlChange() {
+      appSettings.value.baseUrl = normalizeBaseUrl(appSettings.value.baseUrl) || getProviderPreset(appSettings.value.provider).baseUrl || '';
+      modelListHint.value = '';
+      await saveAppSettings();
+    }
+    async function onApiKeyChange() {
+      modelListHint.value = '';
+      await saveAppSettings();
+    }
+    async function loadModelList() {
+      if (isLoadingModels.value) return;
+      const key = currentApiKey();
+      if (!key) { modelListHint.value = '先填写 API Key'; return; }
+      isLoadingModels.value = true;
+      modelListHint.value = '';
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 30000);
+      try {
+        const res = await fetch(`${apiBaseUrl()}/models`, { headers: providerHeaders(key), signal: controller.signal });
+        if (!res.ok) throw new Error(await readApiError(res));
+        const data = await res.json();
+        const ids = (Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [])
+          .map(m => (typeof m === 'string' ? m : (m?.id || m?.name))).filter(Boolean);
+        if (!ids.length) throw new Error('没有拿到模型列表');
+        appSettings.value.modelList = [...new Set(ids)];
+        await saveAppSettings();
+        modelListHint.value = `已获取 ${appSettings.value.modelList.length} 个模型，点输入框挑一个`;
+      } catch (e) {
+        modelListHint.value = '获取失败：' + (e?.name === 'AbortError' ? '超时' : friendlyError(e));
+      } finally {
+        clearTimeout(timer);
+        isLoadingModels.value = false;
+      }
+    }
+    async function testConnection() {
+      if (isTesting.value) return;
+      const key = currentApiKey();
+      if (!key) { modelListHint.value = '先填写 API Key'; return; }
+      isTesting.value = true;
+      modelListHint.value = '';
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 40000);
+      try {
+        const model = appSettings.value.model || provider.value.defaultModel;
+        const res = await fetch(`${apiBaseUrl()}/chat/completions`, {
+          method: 'POST',
+          headers: providerHeaders(key),
+          signal: controller.signal,
+          body: JSON.stringify({ model, messages: [{ role: 'user', content: '只回复两个字：收到' }], stream: false, max_tokens: 40 })
+        });
+        if (!res.ok) throw new Error(await readApiError(res));
+        const data = await res.json();
+        const text = String(data?.choices?.[0]?.message?.content || '').trim();
+        modelListHint.value = `连接成功（${model}）` + (text ? `：${text.slice(0, 40)}` : '');
+        notify('连接成功');
+      } catch (e) {
+        modelListHint.value = '连接失败：' + (e?.name === 'AbortError' ? '超时' : friendlyError(e));
+      } finally {
+        clearTimeout(timer);
+        isTesting.value = false;
+      }
+    }
 
     function emptyProfile(core) {
       return {
@@ -736,10 +1007,16 @@ createApp({
     }
 
     async function saveAppSettings() {
-      appSettings.value.baseUrl = 'https://api.deepseek.com';
-      if (!appSettings.value.model || !appSettings.value.model.trim()) appSettings.value.model = 'deepseek-flash';
-      if (!appSettings.value.auxModel || !appSettings.value.auxModel.trim()) appSettings.value.auxModel = 'deepseek-chat';
-      await dbSet('app_settings', appSettings.value);
+      const s = appSettings.value;
+      s.provider = getProviderPreset(s.provider).id;
+      const preset = getProviderPreset(s.provider);
+      s.baseUrl = normalizeBaseUrl(s.baseUrl) || preset.baseUrl || '';
+      if (!s.model || !String(s.model).trim()) s.model = preset.defaultModel || '';
+      if (!s.auxModel || !String(s.auxModel).trim()) s.auxModel = preset.defaultAuxModel || s.model;
+      if (!Array.isArray(s.modelList)) s.modelList = [];
+      if (!s.moduleModels || typeof s.moduleModels !== 'object') s.moduleModels = {};
+      rememberProviderState();
+      await dbSet('app_settings', s);
     }
     async function saveProfile() {
       profile.value.meta.lastActiveAt = Date.now();
@@ -764,13 +1041,34 @@ createApp({
       const saved = await dbGet('app_settings', null);
       if (saved && typeof saved === 'object') {
         appSettings.value = Object.assign(appSettings.value, saved);
-        appSettings.value.baseUrl = 'https://api.deepseek.com';
-        if (!appSettings.value.model || /deepseek-(chat|reasoner)/.test(appSettings.value.model)) {
-          appSettings.value.model = 'deepseek-flash';
+        // 旧版本把 baseUrl 固定成 DeepSeek，升级时按地址推断服务商。
+        if (!appSettings.value.provider) {
+          const base = String(appSettings.value.baseUrl || '');
+          let id = 'deepseek';
+          if (/dashscope|aliyuncs/i.test(base)) id = 'qwen';
+          else if (/moonshot|kimi/i.test(base)) id = 'moonshot';
+          else if (/openrouter/i.test(base)) id = 'openrouter';
+          else if (/siliconflow/i.test(base)) id = 'siliconflow';
+          else if (/bigmodel|zhipu/i.test(base)) id = 'zhipu';
+          else if (/api\.openai\.com/i.test(base)) id = 'openai';
+          else if (base && !/deepseek/i.test(base)) id = 'custom';
+          appSettings.value.provider = id;
         }
-        if (!appSettings.value.auxModel || /reasoner/.test(appSettings.value.auxModel)) {
-          appSettings.value.auxModel = 'deepseek-chat';
+        const preset = getProviderPreset(appSettings.value.provider);
+        appSettings.value.baseUrl = normalizeBaseUrl(appSettings.value.baseUrl) || preset.baseUrl || '';
+        if (appSettings.value.provider === 'deepseek') {
+          if (!appSettings.value.model || /deepseek-(chat|reasoner)/.test(appSettings.value.model)) {
+            appSettings.value.model = 'deepseek-flash';
+          }
+          if (!appSettings.value.auxModel || /reasoner/.test(appSettings.value.auxModel)) {
+            appSettings.value.auxModel = 'deepseek-chat';
+          }
         }
+        if (!appSettings.value.model) appSettings.value.model = preset.defaultModel || '';
+        if (!appSettings.value.auxModel) appSettings.value.auxModel = preset.defaultAuxModel || appSettings.value.model;
+        if (!Array.isArray(appSettings.value.modelList)) appSettings.value.modelList = [];
+        if (!appSettings.value.moduleModels || typeof appSettings.value.moduleModels !== 'object') appSettings.value.moduleModels = {};
+        if (!appSettings.value.providerState || typeof appSettings.value.providerState !== 'object') appSettings.value.providerState = {};
       }
 
       if (!roleList.value.length) {
@@ -1349,7 +1647,7 @@ createApp({
         { role: 'user', content: `【旧印象】\n${profile.value.playerImpression || '（还没有明确印象）'}\n\n【对话】\n${transcript}\n\n请概括。` }
       ];
       try {
-        const raw = await completeJSON(prompt, 600);
+        const raw = await completeJSON(prompt, 600, 'summary');
         const obj = extractJSON(raw);
         const summary = cleanSummaryText(obj.summary || '').slice(0, 300);
         if (!summary) return null;
@@ -1439,7 +1737,11 @@ createApp({
     }
 
     function friendlyError(err) {
-      return err?.message || String(err) || '未知错误';
+      const msg = err?.message || String(err) || '未知错误';
+      if (/failed to fetch|networkerror|load failed|fetch failed/i.test(msg)) {
+        return '网络请求失败：检查接口地址和网络；有些服务商不允许浏览器直连（跨域）';
+      }
+      return msg;
     }
     async function readApiError(res) {
       let text = '';
@@ -1453,6 +1755,8 @@ createApp({
       }
       detail = String(detail || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
       if (res.status === 401) return 'API Key 无效或已过期';
+      if (res.status === 403) return '无权访问：API Key 权限不足，或该模型没有开通';
+      if (res.status === 404) return '接口不存在：检查 Base URL 和模型名' + (detail ? `（${detail}）` : '');
       if (res.status === 402) return '账户余额不足';
       if (res.status === 413) return '请求太大' + (detail ? `：${detail}` : '，请减少图片或上下文');
       if (res.status === 422) return '参数不被接受' + (detail ? `：${detail}` : '');
@@ -1489,26 +1793,40 @@ createApp({
     }
 
     async function streamChat(apiMessages, onDelta, maxTokens = 400, onMeta = null, options = {}) {
-      const apiKey = (appSettings.value.apiKey || '').trim();
+      const apiKey = currentApiKey();
       if (!apiKey) throw new Error('请先在设置里填写 API Key');
-      const baseUrl = (appSettings.value.baseUrl || 'https://api.deepseek.com').replace(/\/+$/, '');
+      const baseUrl = apiBaseUrl();
+      const preset = provider.value;
       const controller = options.controller || new AbortController();
       if (!options.controller) activeAbort = controller;
-      const timeout = setTimeout(() => controller.abort(), 120000);
+      // 推理模型出字慢，给它更长的耐心。
+      const useModel = modelFor(options.module || 'chat');
+      const isReasoning = /^(o[1-9]|gpt-5)/i.test(String(useModel || ''));
+      const timeout = setTimeout(() => controller.abort(), isReasoning ? 300000 : 120000);
       try {
+        const model = useModel || preset.defaultModel;
         const body = {
-          model: appSettings.value.model || 'deepseek-flash',
+          model,
           messages: apiMessages,
           stream: true,
           temperature: 0.95,
           max_tokens: maxTokens
         };
+        if (isReasoning) {
+          body.max_completion_tokens = maxTokens;
+          delete body.max_tokens;
+          delete body.temperature;
+        }
         if (appSettings.value.webSearch && !options.disableTools) {
-          body.tools = [{ type: 'deepseek_web_search' }, { type: 'deepseek_read_url' }];
+          if (preset.webSearch === 'deepseek') {
+            body.tools = [{ type: 'deepseek_web_search' }, { type: 'deepseek_read_url' }];
+          } else if (preset.webSearch === 'qwen') {
+            body.enable_search = true;
+          }
         }
         const res = await fetch(`${baseUrl}/chat/completions`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
+          headers: providerHeaders(apiKey),
           body: JSON.stringify(body),
           signal: controller.signal
         });
@@ -1523,12 +1841,16 @@ createApp({
         const decoder = new TextDecoder();
         let buf = '';
         const sourceMap = new Map();
-        const emitSources = (calls, annotations) => {
-          for (const src of collectSources(calls, annotations)) {
-            if (!sourceMap.has(src.url)) sourceMap.set(src.url, src);
+        const addSources = (list) => {
+          let changed = false;
+          for (const src of (Array.isArray(list) ? list : [])) {
+            if (!src || !src.url || !/^https?:\/\//i.test(String(src.url)) || sourceMap.has(src.url)) continue;
+            sourceMap.set(src.url, { url: String(src.url), title: src.title || src.url });
+            changed = true;
           }
-          if (sourceMap.size && onMeta) onMeta({ sources: [...sourceMap.values()] });
+          if (changed && onMeta) onMeta({ sources: [...sourceMap.values()] });
         };
+        const emitSources = (calls, annotations) => addSources(collectSources(calls, annotations));
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -1544,7 +1866,9 @@ createApp({
               const j = JSON.parse(d);
               const choice = j.choices?.[0];
               const delta = choice?.delta;
-              if (choice?.server_tool_event?.type === 'call_started') loadingText.value = '正在查资料…';
+              if (choice?.server_tool_event?.type === 'call_started' || delta?.search_info) loadingText.value = '正在查资料…';
+              const searchResults = delta?.search_info?.search_results || choice?.message?.search_info?.search_results;
+              if (Array.isArray(searchResults) && searchResults.length) addSources(searchResults);
               if (delta?.content) onDelta(delta.content);
               const calls = delta?.server_tool_calls || choice?.message?.server_tool_calls;
               const annotations = delta?.annotations || choice?.message?.annotations;
@@ -1558,32 +1882,41 @@ createApp({
       }
     }
 
-    async function completeJSON(apiMessages, maxTokens = 1000, modelName = null) {
-      const apiKey = (appSettings.value.apiKey || '').trim();
+    async function completeJSON(apiMessages, maxTokens = 1000, moduleKey = 'reflect') {
+      const apiKey = currentApiKey();
       if (!apiKey) throw new Error('请先在设置里填写 API Key');
-      const baseUrl = (appSettings.value.baseUrl || 'https://api.deepseek.com').replace(/\/+$/, '');
+      const baseUrl = apiBaseUrl();
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 120000);
+      const model = modelFor(moduleKey) || provider.value.defaultAuxModel;
       const body = {
-        model: modelName || appSettings.value.auxModel || 'deepseek-chat',
+        model,
         messages: apiMessages,
         stream: false,
         temperature: 0.4,
         max_tokens: maxTokens,
         response_format: { type: 'json_object' }
       };
+      if (/^(o[1-9]|gpt-5)/i.test(String(model))) {
+        body.max_completion_tokens = maxTokens;
+        delete body.max_tokens;
+        delete body.temperature;
+      }
+      // 千问 3 的思考过程对 JSON 整理没帮助，关掉更快也更稳。
+      if (appSettings.value.provider === 'qwen' && /qwen3/i.test(String(model))) body.enable_thinking = false;
       try {
         let res = await fetch(`${baseUrl}/chat/completions`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
+          headers: providerHeaders(apiKey),
           body: JSON.stringify(body),
           signal: controller.signal
         });
-        if (!res.ok && res.status === 400) {
+        if (!res.ok && (res.status === 400 || res.status === 422)) {
+          // 不少兼容接口不认 response_format，去掉再试一次。
           delete body.response_format;
           res = await fetch(`${baseUrl}/chat/completions`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
+            headers: providerHeaders(apiKey),
             body: JSON.stringify(body),
             signal: controller.signal
           });
@@ -1596,23 +1929,30 @@ createApp({
       }
     }
 
-    async function completeText(apiMessages, maxTokens = 500) {
-      const apiKey = (appSettings.value.apiKey || '').trim();
+    async function completeText(apiMessages, maxTokens = 500, moduleKey = 'diary') {
+      const apiKey = currentApiKey();
       if (!apiKey) throw new Error('请先在设置里填写 API Key');
-      const baseUrl = (appSettings.value.baseUrl || 'https://api.deepseek.com').replace(/\/+$/, '');
+      const baseUrl = apiBaseUrl();
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 120000);
+      const model = modelFor(moduleKey) || provider.value.defaultModel;
+      const body = {
+        model,
+        messages: apiMessages,
+        stream: false,
+        temperature: 0.9,
+        max_tokens: maxTokens
+      };
+      if (/^(o[1-9]|gpt-5)/i.test(String(model))) {
+        body.max_completion_tokens = maxTokens;
+        delete body.max_tokens;
+        delete body.temperature;
+      }
       try {
         const res = await fetch(`${baseUrl}/chat/completions`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
-          body: JSON.stringify({
-            model: appSettings.value.model || 'deepseek-flash',
-            messages: apiMessages,
-            stream: false,
-            temperature: 0.9,
-            max_tokens: maxTokens
-          }),
+          headers: providerHeaders(apiKey),
+          body: JSON.stringify(body),
           signal: controller.signal
         });
         if (!res.ok) throw new Error(await readApiError(res));
@@ -1761,7 +2101,7 @@ createApp({
 
     async function autoSpeak(kind, note) {
       if (loading.value || isReflecting.value) return;
-      if (!appSettings.value.apiKey || !messages.value.length) return;
+      if (!currentApiKey() || !messages.value.length) return;
       if (document.visibilityState !== 'visible') return;
       if (autoAbort) return;
       const controller = new AbortController();
@@ -2080,7 +2420,7 @@ createApp({
           { role: 'system', content: `你是「${activeRole.value?.name || '角色'}」的记忆整理器。你不是在扮演，而是在整理她刚刚经历的事。\n只依据提供的对话，不得编造未发生的事。\n关系记忆只写与用户有关的认识；自我记忆写角色自己的想法、兴趣、决定。\nshared 表示与用户共同经历，self 表示角色自己的经历或想象；actual 表示真实发生，imagined 表示想象，inferred 表示理解或猜测。\n如果对话里包含联网搜索或阅读链接得到的信息，不要把它写成你和用户的共同经历；只能作为你查到的信息，最多记为 self。\n内在状态用自然语言，不用数值量表、情绪标签、好感度或分数，也不要用“接住/被看见/情绪价值/边界感”这类套话。\n念头 0-2 条，可以完全没有。成长必须有至少两条证据，没有就留空。\nself_updates 最多 1 条：只能写角色对自己的新认识，例如新的偏好、观点、习惯；至少两条证据；不能修改核心人格、价值观、边界，也不能删除或改写安全规则。没有充分证据就留空。\nsession_summary 用一两句话做模糊概括，保留情绪和关系变化，不要逐字复述原话。\nimpressionWorthy 每轮最多标记 1 条，且只能用于 relationship + shared + actual 的记忆；只有确实足以改变角色对玩家整体印象的事才标 true，普通日常、寒暄、普通夸奖标 false。\nplayer_impression 只有在满足【本轮印象条件】时才填写；更新时只参考旧印象和指定的 5 条待用记忆，不要额外加入其他记忆；否则填空字符串。\n记忆要短、具体、方便以后检索。\n${schema}` },
           { role: 'user', content: `【人格摘要】\n${(profile.value.persona.core || '').slice(0, 1000)}\n\n【旧的对玩家的印象】\n${profile.value.playerImpression || '（还没有明确印象）'}\n\n【待用印象记忆】共 ${pendingImpression.length} 条：\n${pendingText}\n\n【本轮印象条件】\n${impressionCondition}\n\n【已有内在状态】\n${JSON.stringify(existingStates.map(s => ({ id: s.id, text: s.text, status: s.status })), null, 2)}\n\n【已有自我认识】\n${JSON.stringify(profile.value.selfModel.filter(s => s.status === 'active').map(s => ({ id: s.id, kind: s.kind, text: s.text })), null, 2)}\n\n【已有记忆】\n${existingMemories.map(m => `- ${m.content}`).join('\n') || '（无）'}\n\n【最近对话】\n${transcript}\n\n请整理。` }
         ];
-        const raw = await completeJSON(prompt, 1100);
+        const raw = await completeJSON(prompt, 1100, 'reflect');
         const obj = extractJSON(raw);
         await applyReflection(obj, context);
         profile.value.meta.lastReflectedMessageId = context[context.length - 1].id;
@@ -2389,7 +2729,7 @@ createApp({
           { role: 'system', content: buildStableSystem({ includePrevious: false }) },
           { role: 'user', content: `写一篇简短的第一人称手记，记录你最近的想法或感受。150字以内。不要解释系统、不要写分析报告，只写手记正文。\n\n最近的对话：\n${recent}` }
         ];
-        let content = await completeText(prompt, 500);
+        let content = await completeText(prompt, 500, 'diary');
         content = String(content || '').trim();
         if (!content) throw new Error('没有生成内容');
         journal.value.unshift({ id: uid('j'), date: getDateString(), content, timestamp: Date.now(), reality: 'imagined' });
@@ -2645,6 +2985,26 @@ createApp({
       }
     }
 
+    // PWA 刷新页面时导航类型是 reload，不算“打开”；sessionStorage 作为老浏览器的兜底。
+    function isFreshAppOpen() {
+      try {
+        const nav = performance.getEntriesByType('navigation')[0];
+        if (nav && nav.type) return nav.type !== 'reload';
+      } catch (e) {}
+      try { return !sessionStorage.getItem(SESSION_FLAG); } catch (e) { return false; }
+    }
+
+    function maybeGreetOnOpen() {
+      const fresh = isFreshAppOpen();
+      try { sessionStorage.setItem(SESSION_FLAG, '1'); } catch (e) {}
+      if (!fresh || showSettings.value) return;
+      if (!appSettings.value.returnGreeting) return;
+      if (!currentApiKey() || !messages.value.length) return;
+      profile.value.meta.lastActiveAt = Date.now();
+      saveProfile();
+      scheduleReturnMessage();
+    }
+
     function handleVisibility() {
       if (document.visibilityState === 'hidden') {
         profile.value.meta.lastActiveAt = Date.now();
@@ -2653,12 +3013,12 @@ createApp({
         saveProfile(); saveMessages(); saveMemories();
       } else {
         const gap = Date.now() - (profile.value.meta.lastActiveAt || Date.now());
-        if (gap >= RETURN_GAP && messages.value.length && appSettings.value.apiKey) {
+        if (gap >= RETURN_GAP && messages.value.length && currentApiKey()) {
           scheduleReturnMessage();
           profile.value.meta.lastActiveAt = Date.now();
         }
         resumeIdle();
-        if (appSettings.value.apiKey && messages.value.length && !loading.value) {
+        if (currentApiKey() && messages.value.length && !loading.value) {
           setTimeout(() => { maybeReflect(false); }, 800);
         }
       }
@@ -2666,6 +3026,7 @@ createApp({
 
     onMounted(async () => {
       await initApp();
+      maybeGreetOnOpen();
       document.addEventListener('visibilitychange', handleVisibility);
       if (memories.value.length) setTimeout(() => { initEmbeddingModel(); }, 1800);
     });
@@ -2692,6 +3053,9 @@ createApp({
       send, stopGeneration, onEnter, onInputChange, onImageSelected, clearPendingImage, attachmentUrl, openImage,
       startEdit, cancelEdit, saveEdit, regenerate, switchRoute,
       switchRole, addNewRole, deleteRole, openSettings, closeSettings, saveAppSettings, savePersona,
+      providerPresets, providerKeyLabel, providerKeyPlaceholder, providerModelPlaceholder, providerAuxPlaceholder, moduleModelRows,
+      providerHint, providerSupportsWebSearch, availableModels, isLoadingModels, isTesting, modelListHint,
+      onProviderChange, onBaseUrlChange, onApiKeyChange, loadModelList, testConnection,
       exportData, importData, clearChat, clearMemories, deleteMemory, deleteState, deleteGrowth, deleteMessage,
       cleanupMemories, restoreMemory, revertSelfNote,
       forceReflect, rebuildVectors, generateDiary, deleteJournal, importPluginFile, togglePlugin, deletePlugin, setPluginConfig,
