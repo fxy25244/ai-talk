@@ -153,12 +153,12 @@ footer button{border:none;border-radius:20px;font-size:14px;font-weight:500;curs
 .diary-header{padding:16px;border-bottom:1px solid #eee;display:flex;justify-content:space-between;align-items:center;background:#fafafa}
 .diary-header h3{font-size:16px;color:#333}
 .diary-header button{background:none;border:none;font-size:14px;color:#999;cursor:pointer}
-.diary-list{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:14px}
+.diary-list{flex:1;min-height:0;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:14px}
 .diary-empty{text-align:center;color:#999;font-size:14px;margin-top:50px}
 .diary-item{background:#fff;border-radius:12px;padding:14px;box-shadow:0 2px 8px rgba(0,0,0,.04);border:1px solid #f0f0f0}
 .diary-date{font-size:12px;color:#888;margin-bottom:6px;font-weight:600}
 .diary-text{font-size:14px;line-height:1.7;color:#333;white-space:pre-wrap}
-.diary-footer{padding:12px 16px;padding-bottom:calc(12px + env(safe-area-inset-bottom));border-top:1px solid #eee;background:#fff;display:flex;flex-direction:column;gap:8px}
+.diary-footer{flex-shrink:0;padding:12px 16px;padding-bottom:calc(12px + env(safe-area-inset-bottom));border-top:1px solid #eee;background:#fff;display:flex;flex-direction:column;gap:8px}
 .btn-write-diary{width:100%;padding:12px;background:#007aff;color:#fff;border:none;border-radius:12px;font-size:15px;font-weight:600;cursor:pointer}
 .btn-write-diary:disabled{opacity:.5;background:#ccc}
 .diary-delete{align-self:flex-end;background:none;border:none;color:#aaa;font-size:11px;cursor:pointer;padding:2px 0}
@@ -264,7 +264,7 @@ footer button{border:none;border-radius:20px;font-size:14px;font-weight:500;curs
         <p v-if="needsRebuildCount > 0" class="hint">有 {{ needsRebuildCount }} 条旧记忆需要重建向量。点“重建向量”即可，旧内容不会丢。</p>
         <div v-if="!memories.length" class="hint">还没有记忆。聊几轮后，她会自己整理。</div>
         <div v-else class="memory-list">
-          <div v-for="mem in memories" :key="mem.id" class="memory-item">
+          <div v-for="mem in memoriesNewestFirst" :key="mem.id" class="memory-item">
             <div class="item-meta">{{ kindLabel(mem.kind) }} · {{ importanceLabel(mem.importance) }}<span v-if="mem.status !== 'active'"> · {{ statusLabel(mem.status) }}</span></div>
             <div class="item-content">{{ mem.content }}</div>
             <div class="item-actions">
@@ -279,7 +279,7 @@ footer button{border:none;border-radius:20px;font-size:14px;font-weight:500;curs
         <h4>她最近在意的事</h4>
         <div v-if="!profile.states.length" class="hint">暂无。内在状态会在对话后慢慢形成。</div>
         <div v-else class="memory-list">
-          <div v-for="st in profile.states" :key="st.id" class="state-item">
+          <div v-for="st in statesNewestFirst" :key="st.id" class="state-item">
             <div class="item-content">{{ st.text }}</div>
             <div class="item-meta">{{ st.status === 'active' ? '仍在影响她' : st.status === 'fading' ? '正在淡化' : '已经放下' }}</div>
             <button class="link-danger" @click="deleteState(st.id)">删除</button>
@@ -435,11 +435,11 @@ footer button{border:none;border-radius:20px;font-size:14px;font-weight:500;curs
           <div class="diary-text">{{ log.content }}</div>
           <button class="diary-delete" @click="deleteJournal(log.id)">删除</button>
         </div>
-        <div style="text-align:center;margin-top:8px;">
-          <button class="btn-write-diary" @click="generateDiary" :disabled="isGeneratingDiary || loading">
-            {{ isGeneratingDiary ? '她正在写…' : '✍️ 让她写一篇手记' }}
-          </button>
-        </div>
+      </div>
+      <div class="diary-footer">
+        <button class="btn-write-diary" @click="generateDiary" :disabled="isGeneratingDiary || loading">
+          {{ isGeneratingDiary ? '她正在写…' : '✍️ 让她写一篇手记' }}
+        </button>
       </div>
     </div>
   </div>
@@ -457,6 +457,9 @@ createApp({
     const EMBED_DIM = 512;
     const QUERY_PREFIX = '为这个句子生成表示以用于检索相关文章：';
     const REFLECT_EVERY = 6;
+    // 上下文条数裁剪：未裁剪窗口累计到 80 条时，丢掉最早 60 条、保留最近 20 条（之后继续累积）。
+    const HISTORY_TRIM_AT = 80;
+    const HISTORY_KEEP = 20;
     const RETURN_GAP = 20 * 60 * 1000;
     const SESSION_FLAG = 'aitalk_session_open';
     const IDLE_DELAY = 2 * 60 * 1000;
@@ -795,6 +798,7 @@ createApp({
         sessionImpression: '',
         activeSegmentSummary: '',
         activeSegmentSummaryEndId: '',
+        contextWindowStartId: '',
         meta: { createdAt: Date.now(), lastActiveAt: Date.now(), lastReflectionAt: 0, lastReflectedMessageId: null, allowSelfEdit: true }
       };
     }
@@ -854,6 +858,9 @@ createApp({
     const examplesText = computed({ get: () => profile.value.persona.examples.join('\n'), set: v => { profile.value.persona.examples = String(v || '').split('\n').map(x => x.trim()).filter(Boolean).slice(0, 6); } });
     const activeSelfNotes = computed(() => profile.value.selfModel.filter(s => s.status === 'active'));
     const pendingImpressionCount = computed(() => memories.value.filter(m => m.impressionWorthy && !m.impressionApplied).length);
+    // 设置页列表按时间倒序展示（最新在上）；不改动原数组，检索和提示词逻辑照旧。
+    const memoriesNewestFirst = computed(() => memories.value.slice().sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
+    const statesNewestFirst = computed(() => profile.value.states.slice().sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
 
     const getKey = (base) => `role_${activeRoleId.value}_${base}`;
 
@@ -914,6 +921,7 @@ createApp({
         sessionImpression: typeof raw.sessionImpression === 'string' ? raw.sessionImpression : '',
         activeSegmentSummary: cleanSummaryText(typeof raw.activeSegmentSummary === 'string' ? raw.activeSegmentSummary : ''),
         activeSegmentSummaryEndId: raw.activeSegmentSummaryEndId || '',
+        contextWindowStartId: typeof raw.contextWindowStartId === 'string' ? raw.contextWindowStartId : '',
         meta: Object.assign({ createdAt: Date.now(), lastActiveAt: Date.now(), lastReflectionAt: 0, lastReflectedMessageId: null, allowSelfEdit: true }, raw.meta || {})
       };
     }
@@ -949,7 +957,7 @@ createApp({
       for (const m of raw) {
         if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
         if (isRemovablePlaceholderMessage(m)) continue;
-        out.push({
+        const normalized = {
           id: m.id || uid('msg'),
           role: m.role,
           content: typeof m.content === 'string' ? m.content : '',
@@ -959,7 +967,10 @@ createApp({
           error: m.error === true,
           sources: Array.isArray(m.sources) ? m.sources.filter(s => s && s.url).map(s => ({ url: s.url, title: s.title || s.url })) : [],
           attachments: Array.isArray(m.attachments) ? m.attachments.filter(a => a && a.id).map(a => ({ id: a.id, type: 'image', mime: a.mime || 'image/jpeg', width: a.width || 0, height: a.height || 0 })) : []
-        });
+        };
+        // 上一轮实际发给模型的 user 文本（含动态背景）。重放它才能复用整段缓存前缀；旧数据没有这个字段，按原文重放。
+        if (m.role === 'user' && typeof m.apiReplayText === 'string' && m.apiReplayText) normalized.apiReplayText = m.apiReplayText;
+        out.push(normalized);
       }
       while (out.length && out[out.length - 1].role === 'assistant' && !out[out.length - 1].content && !out[out.length - 1].attachments.length) out.pop();
       return out;
@@ -1479,25 +1490,7 @@ createApp({
       else if (profile.value.player.name) blocks.push(`用户叫「${profile.value.player.name}」。`);
       if (profile.value.world) blocks.push(`【世界观】\n${profile.value.world}`);
 
-      const coreMems = options.lean ? [] : memories.value
-        .filter(m => m.status === 'active' && (m.kind === 'base' || m.importance === 'core'))
-        .sort((a, b) => importanceRank(b.importance) - importanceRank(a.importance) || (a.createdAt || 0) - (b.createdAt || 0))
-        .slice(0, 10);
-      if (coreMems.length) {
-        blocks.push(`【核心记忆】\n${coreMems.map(m => '- ' + m.content).join('\n')}`);
-      }
-
-      if (options.includePrevious && !options.lean) {
-        const summary = cleanSummaryText(profile.value.sessionSummary);
-        if (summary) {
-          blocks.push(`【上一轮连续对话的摘要】\n${summary}\n你只记得大概，具体细节可能已经记错。`);
-          const priorImpression = profile.value.sessionImpression || profile.value.playerImpression;
-          if (priorImpression) blocks.push(`【上一轮结束时她对玩家的印象】\n${priorImpression}`);
-        } else {
-          blocks.push(`【上一轮连续对话】\n你对上一轮的具体内容已经记不清，只保留一些模糊的感觉。`);
-        }
-      }
-
+      // system 只保留跨轮稳定不变的角色设定和固定规则；会变的核心记忆、上轮摘要等放到当前 user 的动态背景里。
       blocks.push(`【表达】
 玩家输入里，（）或 () 中是动作或环境补充，不是玩家说出口的话。
 不要用心理咨询式套话，也不要把这些词当作关系宣言：
@@ -1510,12 +1503,34 @@ createApp({
 不要编造与玩家共同经历过的事；自己的想象要明确是想象。
 如果玩家发来图片，像角色本人一样反应，不要逐项描述画面，不要做图像分析报告。
 联网工具只在需要核实事实或玩家明确要求时使用；查到的信息不是你和玩家的共同经历。`);
+
       return blocks.filter(Boolean).join('\n\n');
     }
 
-    function buildDynamicContext(relevantMemories, activeSegmentSummary) {
+    function getCoreMemoryBlock() {
+      const coreMems = memories.value
+        .filter(m => m.status === 'active' && (m.kind === 'base' || m.importance === 'core'))
+        .sort((a, b) => importanceRank(b.importance) - importanceRank(a.importance) || (a.createdAt || 0) - (b.createdAt || 0))
+        .slice(0, 10);
+      return coreMems.length ? `【核心记忆】\n${coreMems.map(m => '- ' + m.content).join('\n')}` : '';
+    }
+
+    function buildPreviousSessionBlock() {
+      const summary = cleanSummaryText(profile.value.sessionSummary);
+      if (!summary) return '【上一轮连续对话】\n你对上一轮的具体内容已经记不清，只保留一些模糊的感觉。';
+      let text = `【上一轮连续对话的摘要】\n${summary}\n你只记得大概，具体细节可能已经记错。`;
+      const priorImpression = profile.value.sessionImpression || profile.value.playerImpression;
+      if (priorImpression) text += `\n\n【上一轮结束时她对玩家的印象】\n${priorImpression}`;
+      return text;
+    }
+
+    function buildDynamicContext(relevantMemories, activeSegmentSummary, includePrevious = false) {
       const blocks = [`【以下是系统提供的背景，不是玩家发言】`];
       blocks.push(`当前时间：${getCurrentTimeString()}（${getTimeZoneName()}）。\n时间只是环境背景。不要主动报时，不要每轮提日期；只有玩家提到时间、日期，或当前话题与时间自然相关时，才可以顺带提及。`);
+
+      const coreBlock = getCoreMemoryBlock();
+      if (coreBlock) blocks.push(coreBlock);
+      if (includePrevious) blocks.push(buildPreviousSessionBlock());
 
       if (profile.value.playerImpression) blocks.push(`【角色对玩家的印象】\n${profile.value.playerImpression}`);
 
@@ -1595,6 +1610,21 @@ createApp({
       return parts.length > 1 ? parts : text;
     }
 
+    function historyPromptContent(m) {
+      return m.role === 'user' && typeof m.apiReplayText === 'string' && m.apiReplayText ? m.apiReplayText : m.content;
+    }
+
+    function invalidatePromptSnapshots() {
+      const lists = [messages.value];
+      for (const br of Object.values(branches.value || {})) {
+        if (Array.isArray(br?.list)) lists.push(...br.list);
+      }
+      for (const list of lists) {
+        if (!Array.isArray(list)) continue;
+        for (const m of list) if (m) delete m.apiReplayText;
+      }
+    }
+
     function segmentStartAt(endIndex) {
       for (let i = endIndex; i >= 1; i--) {
         const m = messages.value[i];
@@ -1612,22 +1642,31 @@ createApp({
     }
 
     function getSegmentWindow(start, currentIndex) {
-      const all = messages.value.slice(start, currentIndex + 1).filter(m => m && (m.content || (m.attachments && m.attachments.length)));
-      let totalChars = all.reduce((n, m) => n + (m.content || '').length, 0);
-      if (all.length <= 80 && totalChars <= 30000) return { start, omitted: [] };
-      let keepStart = currentIndex;
-      let count = 0;
-      let chars = 0;
-      for (let i = currentIndex; i >= start; i--) {
-        const m = messages.value[i];
-        if (!m) continue;
-        const len = (m.content || '').length;
-        if (i < currentIndex && (count >= 60 || chars + len > 20000)) { keepStart = i + 1; break; }
-        count++;
-        chars += len;
-        keepStart = i;
+      // 只按条数裁剪，不再看字数：当前未裁剪窗口累计到 80 条时，丢掉最早 60 条、保留最近 20 条，
+      // 然后继续累积，再到 80 条时再裁一次。裁剪起点存在 profile 里，刷新/重开不会把旧消息又带回来。
+      const usable = (m) => m && (m.role === 'user' || m.role === 'assistant') && (m.content || (m.attachments && m.attachments.length)) && !isBadHistoryMessage(m);
+      let windowStart = start;
+      const saved = profile.value.contextWindowStartId || '';
+      if (saved) {
+        const savedIndex = messages.value.findIndex(m => m && m.id === saved);
+        if (savedIndex >= start && savedIndex <= currentIndex) windowStart = savedIndex;
       }
-      return { start: keepStart, omitted: messages.value.slice(start, keepStart).filter(m => m && (m.content || (m.attachments && m.attachments.length))) };
+      let count = 0;
+      for (let i = windowStart; i <= currentIndex; i++) if (usable(messages.value[i])) count++;
+      if (count >= HISTORY_TRIM_AT) {
+        let seen = 0;
+        for (let i = currentIndex; i >= windowStart; i--) {
+          if (!usable(messages.value[i])) continue;
+          seen++;
+          if (seen >= HISTORY_KEEP) { windowStart = i; break; }
+        }
+        const newStartId = messages.value[windowStart]?.id || '';
+        if (profile.value.contextWindowStartId !== newStartId) {
+          profile.value.contextWindowStartId = newStartId;
+          saveProfile();
+        }
+      }
+      return { start: windowStart, omitted: messages.value.slice(start, windowStart).filter(usable) };
     }
 
     async function summarizeMessages(msgs) {
@@ -1719,7 +1758,7 @@ createApp({
         }
       }
 
-      const api = [{ role: 'system', content: buildStableSystem({ includePrevious: !lean && isNewSegment, lean }) }];
+      const api = [{ role: 'system', content: buildStableSystem() }];
       const historyEnd = aIdx - 2;
       for (let i = window.start; i <= historyEnd; i++) {
         const m = messages.value[i];
@@ -1727,11 +1766,19 @@ createApp({
         if (isBadHistoryMessage(m)) continue;
         if (m.role === 'assistant' && !m.content) continue;
         if (!m.content) continue;
-        api.push({ role: m.role, content: m.content });
+        api.push({ role: m.role, content: historyPromptContent(m) });
       }
-      const dynamicContext = lean ? buildLeanDynamicContext() : buildDynamicContext(relevantMemories, activeSummary);
-      api.push({ role: 'user', content: await buildFinalUserContent(current, dynamicContext) });
+      const dynamicContext = lean ? buildLeanDynamicContext() : buildDynamicContext(relevantMemories, activeSummary, isNewSegment);
+      const currentPrompt = { role: 'user', content: await buildFinalUserContent(current, dynamicContext) };
+      api.push(currentPrompt);
       const finalApi = applyBeforePrompt(api);
+      if (!lean) {
+        // 记录实际要发送的 user 文本（含动态背景）。下一轮历史原样重放它，缓存前缀才不会在上一轮 user 处断开。
+        // 带图片时 content 是数组，不把 base64 存进消息记录；这类消息仍按原文重放，是已知例外。
+        const sentUser = finalApi.includes(currentPrompt) ? currentPrompt : finalApi[finalApi.length - 1];
+        if (sentUser && sentUser.role === 'user' && typeof sentUser.content === 'string' && sentUser.content) current.apiReplayText = sentUser.content;
+        else delete current.apiReplayText;
+      }
       applyAfterPrompt(finalApi);
       return finalApi;
     }
@@ -1761,9 +1808,16 @@ createApp({
       if (res.status === 413) return '请求太大' + (detail ? `：${detail}` : '，请减少图片或上下文');
       if (res.status === 422) return '参数不被接受' + (detail ? `：${detail}` : '');
       if (res.status === 429) return '请求太频繁，稍后再试';
-      if (res.status === 400) return detail ? `请求被拒绝（400）：${detail}` : '请求被拒绝（400）：上下文、图片或工具参数可能不被接受';
+      if (res.status === 400) return detail ? `请求被拒绝（400）：${detail}` : '请求被拒绝（400）：未返回具体原因';
       if (res.status >= 500) return '服务端暂时不可用';
       return detail || `请求失败（${res.status}）`;
+    }
+
+    // 只有服务端明确说是上下文长度超限才走精简重试；其它 400（参数、模型、图片、工具不支持等）照实报错。
+    function isContextOverflowError(e) {
+      if (e?.status !== 400) return false;
+      const msg = String(e.message || '');
+      return /(context[ _-]?(length|window)|maximum context|max(imum)? (input|prompt) (length|tokens)|too many tokens|token limit|input (is )?too long|prompt (is )?too long|range of input length|input length|reduce the length|exceed(s|ed)? (the )?(maximum|max|allowed|context|token|length|limit)|长度超过|超过.{0,8}(最大)?长度|超出.{0,8}长度|上下文.{0,6}(过长|太长|超限|超长)|输入.{0,6}(过长|太长|超限|超长))/i.test(msg);
     }
 
     function safeSourceUrl(url) {
@@ -1992,7 +2046,8 @@ createApp({
         try {
           await run(api);
         } catch (e) {
-          if (e?.status !== 400) throw e;
+          if (e?.status === 400) console.warn('[aitalk] 聊天请求被拒绝（400）：', e.message);
+          if (!isContextOverflowError(e)) throw e;
           assistant.content = '';
           assistant.sources = [];
           const leanApi = await buildApiMessages(aIdx, [], { lean: true });
@@ -2077,7 +2132,7 @@ createApp({
         if (!m || isBadHistoryMessage(m)) continue;
         if (m.role === 'assistant' && !m.content) continue;
         if (!m.content) continue;
-        api.push({ role: m.role, content: m.content });
+        api.push({ role: m.role, content: historyPromptContent(m) });
       }
       const dynamic = buildDynamicContext([], '');
       const finalNote = note || (kind === 'return'
@@ -2417,8 +2472,8 @@ createApp({
   "player_impression": "只有达到更新条件时才填写；结合旧印象和 5 条待用记忆，否则留空"
 }`;
         const prompt = [
-          { role: 'system', content: `你是「${activeRole.value?.name || '角色'}」的记忆整理器。你不是在扮演，而是在整理她刚刚经历的事。\n只依据提供的对话，不得编造未发生的事。\n关系记忆只写与用户有关的认识；自我记忆写角色自己的想法、兴趣、决定。\nshared 表示与用户共同经历，self 表示角色自己的经历或想象；actual 表示真实发生，imagined 表示想象，inferred 表示理解或猜测。\n如果对话里包含联网搜索或阅读链接得到的信息，不要把它写成你和用户的共同经历；只能作为你查到的信息，最多记为 self。\n内在状态用自然语言，不用数值量表、情绪标签、好感度或分数，也不要用“接住/被看见/情绪价值/边界感”这类套话。\n念头 0-2 条，可以完全没有。成长必须有至少两条证据，没有就留空。\nself_updates 最多 1 条：只能写角色对自己的新认识，例如新的偏好、观点、习惯；至少两条证据；不能修改核心人格、价值观、边界，也不能删除或改写安全规则。没有充分证据就留空。\nsession_summary 用一两句话做模糊概括，保留情绪和关系变化，不要逐字复述原话。\nimpressionWorthy 每轮最多标记 1 条，且只能用于 relationship + shared + actual 的记忆；只有确实足以改变角色对玩家整体印象的事才标 true，普通日常、寒暄、普通夸奖标 false。\nplayer_impression 只有在满足【本轮印象条件】时才填写；更新时只参考旧印象和指定的 5 条待用记忆，不要额外加入其他记忆；否则填空字符串。\n记忆要短、具体、方便以后检索。\n${schema}` },
-          { role: 'user', content: `【人格摘要】\n${(profile.value.persona.core || '').slice(0, 1000)}\n\n【旧的对玩家的印象】\n${profile.value.playerImpression || '（还没有明确印象）'}\n\n【待用印象记忆】共 ${pendingImpression.length} 条：\n${pendingText}\n\n【本轮印象条件】\n${impressionCondition}\n\n【已有内在状态】\n${JSON.stringify(existingStates.map(s => ({ id: s.id, text: s.text, status: s.status })), null, 2)}\n\n【已有自我认识】\n${JSON.stringify(profile.value.selfModel.filter(s => s.status === 'active').map(s => ({ id: s.id, kind: s.kind, text: s.text })), null, 2)}\n\n【已有记忆】\n${existingMemories.map(m => `- ${m.content}`).join('\n') || '（无）'}\n\n【最近对话】\n${transcript}\n\n请整理。` }
+          { role: 'system', content: `你是「${activeRole.value?.name || '角色'}」的记忆整理器。你不是在扮演，而是在整理她刚刚经历的事。\n只依据提供的对话，不得编造未发生的事。\n关系记忆只写与用户有关的认识；自我记忆写角色自己的想法、兴趣、决定。\nshared 表示与用户共同经历，self 表示角色自己的经历或想象；actual 表示真实发生，imagined 表示想象，inferred 表示理解或猜测。\n如果对话里包含联网搜索或阅读链接得到的信息，不要把它写成你和用户的共同经历；只能作为你查到的信息，最多记为 self。\n内在状态用自然语言，不用数值量表、情绪标签、好感度或分数，也不要用“接住/被看见/情绪价值/边界感”这类套话。\n念头 0-2 条，可以完全没有。\nevidenceMemoryIds 只能引用【已有记忆】中方括号里的 id，或你本轮 memories 数组里新写的记忆（用 "new:1" 表示 memories 的第 1 条，"new:2" 表示第 2 条，以此类推）。growth 和 self_updates 都必须有至少 2 条不同的有效证据；没有就留空，不能编造 id。\ngrowth 最多 1 条：只写有证据的变化。\nself_updates 最多 1 条：只能写角色对自己的新认识，例如新的偏好、观点、习惯；不能修改核心人格、价值观、边界，也不能删除或改写安全规则。没有充分证据就留空。\nsession_summary 用一两句话做模糊概括，保留情绪和关系变化，不要逐字复述原话。\nimpressionWorthy 每轮最多标记 1 条，且只能用于 relationship + shared + actual 的记忆；只有确实足以改变角色对玩家整体印象的事才标 true，普通日常、寒暄、普通夸奖标 false。\nplayer_impression 只有在满足【本轮印象条件】时才填写；更新时只参考旧印象和指定的 5 条待用记忆，不要额外加入其他记忆；否则填空字符串。\n记忆要短、具体、方便以后检索。\n${schema}` },
+          { role: 'user', content: `【人格摘要】\n${(profile.value.persona.core || '').slice(0, 1000)}\n\n【旧的对玩家的印象】\n${profile.value.playerImpression || '（还没有明确印象）'}\n\n【待用印象记忆】共 ${pendingImpression.length} 条：\n${pendingText}\n\n【本轮印象条件】\n${impressionCondition}\n\n【已有内在状态】\n${JSON.stringify(existingStates.map(s => ({ id: s.id, text: s.text, status: s.status })), null, 2)}\n\n【已有自我认识】\n${JSON.stringify(profile.value.selfModel.filter(s => s.status === 'active').map(s => ({ id: s.id, kind: s.kind, text: s.text })), null, 2)}\n\n【已有记忆】\n${existingMemories.map(m => `- [${m.id}] ${m.content}`).join('\n') || '（无）'}\n\n【最近对话】\n${transcript}\n\n请整理。` }
         ];
         const raw = await completeJSON(prompt, 1100, 'reflect');
         const obj = extractJSON(raw);
@@ -2439,9 +2494,10 @@ createApp({
     async function applyReflection(obj, context) {
       const msgIds = new Set(context.map(m => m.id));
       const memIds = new Set(memories.value.map(m => m.id));
+      const newMemIds = new Map();
       let worthyMarked = 0;
 
-      for (const m of (Array.isArray(obj.memories) ? obj.memories : []).slice(0, 3)) {
+      for (const [memIndex, m] of (Array.isArray(obj.memories) ? obj.memories : []).slice(0, 3).entries()) {
         const content = String(m.content || '').trim();
         if (!content) continue;
         const sources = (Array.isArray(m.sourceMessageIds) ? m.sourceMessageIds : []).filter(id => msgIds.has(id));
@@ -2473,12 +2529,26 @@ createApp({
         }
         memories.value.push(mem);
         memIds.add(mem.id);
+        newMemIds.set(memIndex + 1, mem.id);
       }
+
+      // 新记忆的 id 由客户端生成，模型不可能提前知道。允许它用 "new:N" 指向本轮 memories 的第 N 条。
+      const resolveEvidence = (ids) => {
+        const out = [];
+        for (const raw of (Array.isArray(ids) ? ids : [])) {
+          const key = String(raw || '').trim();
+          let mid = memIds.has(key) ? key : null;
+          const ref = key.match(/^new\s*[:：#]?\s*(\d+)$/i);
+          if (!mid && ref) mid = newMemIds.get(Number(ref[1])) || null;
+          if (mid && !out.includes(mid)) out.push(mid);
+        }
+        return out;
+      };
 
       for (const s of (Array.isArray(obj.state_updates) ? obj.state_updates : []).slice(0, 3)) {
         const text = String(s.text || '').trim();
         if (!text) continue;
-        const srcMem = (Array.isArray(s.sourceMemoryIds) ? s.sourceMemoryIds : []).filter(id => memIds.has(id));
+        const srcMem = resolveEvidence(s.sourceMemoryIds);
         const srcMsg = (Array.isArray(s.sourceMessageIds) ? s.sourceMessageIds : []).filter(id => msgIds.has(id));
         if (!srcMem.length && !srcMsg.length) continue;
         const status = ['active', 'fading', 'resolved'].includes(s.status) ? s.status : 'active';
@@ -2499,14 +2569,14 @@ createApp({
         const text = String(t.text || '').trim();
         if (!text) continue;
         if (profile.value.thoughts.some(x => x.text === text)) continue;
-        const srcMem = (Array.isArray(t.sourceMemoryIds) ? t.sourceMemoryIds : []).filter(id => memIds.has(id));
+        const srcMem = resolveEvidence(t.sourceMemoryIds);
         profile.value.thoughts.push({ id: uid('th'), text, sourceMemoryIds: srcMem, status: 'open', createdAt: Date.now(), lastTouchedAt: Date.now() });
       }
 
       for (const g of (Array.isArray(obj.growth) ? obj.growth : []).slice(0, 1)) {
         const text = String(g.text || '').trim();
         if (!text) continue;
-        const evidence = (Array.isArray(g.evidenceMemoryIds) ? g.evidenceMemoryIds : []).filter(id => memIds.has(id));
+        const evidence = resolveEvidence(g.evidenceMemoryIds);
         if (evidence.length < 2) continue;
         if (profile.value.growth.some(x => x.text === text)) continue;
         profile.value.growth.push({ id: uid('gr'), text, evidenceMemoryIds: evidence, status: 'active', createdAt: Date.now() });
@@ -2517,7 +2587,7 @@ createApp({
         if (!profile.value.meta.allowSelfEdit) break;
         const kind = ['preference', 'opinion', 'habit', 'self'].includes(su.kind) ? su.kind : 'self';
         const text = String(su.text || '').trim().slice(0, 120);
-        const evidence = (Array.isArray(su.evidenceMemoryIds) ? su.evidenceMemoryIds : []).filter(id => memIds.has(id));
+        const evidence = resolveEvidence(su.evidenceMemoryIds);
         if (evidence.length < 2) continue;
         const action = su.action === 'remove' || su.action === 'update' ? su.action : 'add';
         if (action === 'remove' || action === 'update') {
@@ -2686,17 +2756,29 @@ createApp({
       profile.value.selfEdits.push({ id: uid('se'), action: 'revert_by_user', before: note.text, after: '', evidenceMemoryIds: note.evidenceMemoryIds || [], createdAt: Date.now() });
       if (profile.value.selfEdits.length > 50) profile.value.selfEdits = profile.value.selfEdits.slice(-50);
       await saveProfile();
+      invalidatePromptSnapshots();
+      await saveMessages();
+      await saveBranches();
       notify('已撤销');
     }
 
     async function deleteMemory(id) {
       if (!confirm('删除这条记忆？')) return;
       const idx = memories.value.findIndex(m => m.id === id);
-      if (idx >= 0) { memories.value.splice(idx, 1); await saveMemories(); }
+      if (idx >= 0) {
+        memories.value.splice(idx, 1);
+        await saveMemories();
+        invalidatePromptSnapshots();
+        await saveMessages();
+        await saveBranches();
+      }
     }
     async function deleteState(id) {
       profile.value.states = profile.value.states.filter(s => s.id !== id);
       await saveProfile();
+      invalidatePromptSnapshots();
+      await saveMessages();
+      await saveBranches();
     }
     async function deleteMessage(index) {
       if (loading.value) return notify('正在生成，稍后再删');
@@ -2716,6 +2798,9 @@ createApp({
     async function deleteGrowth(id) {
       profile.value.growth = profile.value.growth.filter(g => g.id !== id);
       await saveProfile();
+      invalidatePromptSnapshots();
+      await saveMessages();
+      await saveBranches();
     }
 
     async function generateDiary() {
@@ -2726,7 +2811,7 @@ createApp({
       try {
         const recent = messages.value.slice(-12).map(m => `${m.role === 'user' ? '用户' : '角色'}：${m.content}`).join('\n');
         const prompt = [
-          { role: 'system', content: buildStableSystem({ includePrevious: false }) },
+          { role: 'system', content: [buildStableSystem(), getCoreMemoryBlock()].filter(Boolean).join('\n\n') },
           { role: 'user', content: `写一篇简短的第一人称手记，记录你最近的想法或感受。150字以内。不要解释系统、不要写分析报告，只写手记正文。\n\n最近的对话：\n${recent}` }
         ];
         let content = await completeText(prompt, 500, 'diary');
@@ -2822,6 +2907,7 @@ createApp({
       profile.value.sessionImpression = '';
       profile.value.activeSegmentSummary = '';
       profile.value.activeSegmentSummaryEndId = '';
+      profile.value.contextWindowStartId = '';
       await saveMessages();
       await saveBranches();
       notify('对话已清空');
@@ -2840,11 +2926,15 @@ createApp({
       profile.value.sessionImpression = '';
       profile.value.activeSegmentSummary = '';
       profile.value.activeSegmentSummaryEndId = '';
+      profile.value.contextWindowStartId = '';
       profile.value.playerImpression = '';
       profile.value.playerImpressionAt = 0;
       profile.value.playerImpressionEvidenceIds = [];
       profile.value.meta.lastReflectedMessageId = messages.value[messages.value.length - 1]?.id || null;
       profile.value.meta.lastReflectionAt = Date.now();
+      invalidatePromptSnapshots();
+      await saveMessages();
+      await saveBranches();
       await saveMemories();
       await saveProfile();
       notify('记忆已清空');
@@ -2865,6 +2955,7 @@ createApp({
       const old = JSON.parse(JSON.stringify(messages.value));
       const target = messages.value[index];
       target.content = txt;
+      delete target.apiReplayText;
       target.timestamp = Date.now();
       messages.value = messages.value.slice(0, index + 1);
       clampHistoryWindow();
@@ -3048,7 +3139,7 @@ createApp({
       visibleStartIndex, stickToBottom, isLoadingOlder, onMainScroll, loadOlder, scrollToLatest,
       editingIndex, editInput, isGeneratingDiary, isReflecting, isRebuilding, isCleaning, toast, needsRebuildCount,
       activeSelfNotes, pluginList, pluginMount, pluginFile,
-      pendingImpressionCount,
+      pendingImpressionCount, memoriesNewestFirst, statesNewestFirst,
       traitsText, valuesText, likesText, dislikesText, examplesText,
       send, stopGeneration, onEnter, onInputChange, onImageSelected, clearPendingImage, attachmentUrl, openImage,
       startEdit, cancelEdit, saveEdit, regenerate, switchRoute,
