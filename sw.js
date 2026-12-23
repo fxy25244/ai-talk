@@ -1,4 +1,4 @@
-const CACHE_NAME = 'aitalk-v2-10';
+const CACHE_NAME = 'aitalk-v2-20';
 const LOCAL_ASSETS = [
   './',
   './index.html',
