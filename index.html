@@ -1660,6 +1660,14 @@ createApp({
           seen++;
           if (seen >= HISTORY_KEEP) { windowStart = i; break; }
         }
+      }
+      // 窗口起点必须落在 user 上。请求时 currentIndex 是本轮 user，
+      // 从它往前数满 20 条时第 20 条是 assistant，旧逻辑直接把它存成了起点，
+      // 于是下一次请求变成 system + assistant，接口返回
+      // “an assistant message must follow a user message”。这里统一向后对齐到 user。
+      while (windowStart <= currentIndex && messages.value[windowStart]?.role !== 'user') windowStart++;
+      // 顺便修复已经被旧版本存进 profile 的 assistant 起点。
+      if (windowStart > start) {
         const newStartId = messages.value[windowStart]?.id || '';
         if (profile.value.contextWindowStartId !== newStartId) {
           profile.value.contextWindowStartId = newStartId;
@@ -1748,7 +1756,10 @@ createApp({
       let window;
       let activeSummary = '';
       if (lean) {
-        window = { start: Math.max(0, aIdx - 10), omitted: [] };
+        let leanStart = Math.max(0, aIdx - 10);
+        // 同样不能以 assistant 开头；向后对齐到下一条 user。
+        while (leanStart < aIdx - 1 && messages.value[leanStart]?.role !== 'user') leanStart++;
+        window = { start: leanStart, omitted: [] };
       } else {
         if (isNewSegment) await ensurePreviousSessionSummary(segmentStart);
         window = getSegmentWindow(segmentStart, aIdx - 1);
@@ -1765,13 +1776,17 @@ createApp({
         if (!m) continue;
         if (isBadHistoryMessage(m)) continue;
         if (m.role === 'assistant' && !m.content) continue;
-        if (!m.content) continue;
+        if (!m.content) {
+          // 纯图片消息没有文字，不能直接丢掉；否则前后两条 assistant 会连在一起。
+          if (m.role === 'user' && m.attachments?.length) api.push({ role: 'user', content: '[用户发送了图片]' });
+          continue;
+        }
         api.push({ role: m.role, content: historyPromptContent(m) });
       }
       const dynamicContext = lean ? buildLeanDynamicContext() : buildDynamicContext(relevantMemories, activeSummary, isNewSegment);
       const currentPrompt = { role: 'user', content: await buildFinalUserContent(current, dynamicContext) };
       api.push(currentPrompt);
-      const finalApi = applyBeforePrompt(api);
+      const finalApi = sanitizeApiMessages(applyBeforePrompt(api));
       if (!lean) {
         // 记录实际要发送的 user 文本（含动态背景）。下一轮历史原样重放它，缓存前缀才不会在上一轮 user 处断开。
         // 带图片时 content 是数组，不把 base64 存进消息记录；这类消息仍按原文重放，是已知例外。
@@ -2131,7 +2146,11 @@ createApp({
         const m = messages.value[i];
         if (!m || isBadHistoryMessage(m)) continue;
         if (m.role === 'assistant' && !m.content) continue;
-        if (!m.content) continue;
+        if (!m.content) {
+          // 纯图片消息没有文字，不能直接丢掉；否则前后两条 assistant 会连在一起。
+          if (m.role === 'user' && m.attachments?.length) api.push({ role: 'user', content: '[用户发送了图片]' });
+          continue;
+        }
         api.push({ role: m.role, content: historyPromptContent(m) });
       }
       const dynamic = buildDynamicContext([], '');
@@ -2141,7 +2160,7 @@ createApp({
           ? '【系统：玩家有一会儿没说话了。】\n你自己接着刚才的话题说一句，自然一点。'
           : '【系统：这是你主动想说的一句话。】\n自然一点，不要解释你为什么开口。');
       api.push({ role: 'user', content: `${dynamic}\n\n${finalNote}` });
-      return applyBeforePrompt(api);
+      return sanitizeApiMessages(applyBeforePrompt(api));
     }
 
     function cancelAuto() {
@@ -2296,6 +2315,44 @@ createApp({
         if (typeof p[name] !== 'function') continue;
         try { p[name](pluginContext(getPluginConfig(p)), ...args); } catch (e) { console.warn('插件钩子失败', p.name, name, e); }
       }
+    }
+
+    function promptHasContent(c) {
+      if (Array.isArray(c)) return c.some(p => (p && p.type === 'image_url') || (p && p.type === 'text' && String(p.text || '').trim()));
+      return typeof c === 'string' && c.trim().length > 0;
+    }
+    function promptToParts(c) {
+      return Array.isArray(c) ? c.slice() : [{ type: 'text', text: String(c || '') }];
+    }
+    function mergePromptContent(a, b) {
+      return [...promptToParts(a), { type: 'text', text: '\n\n' }, ...promptToParts(b)];
+    }
+    // 兜底：无论历史怎么裁剪、插件怎么改，发给接口的消息都保证以 user 开头、
+    // 且 user / assistant 严格交替；否则部分服务商会直接返回 400。
+    function sanitizeApiMessages(list) {
+      const system = [];
+      const out = [];
+      for (const m of (Array.isArray(list) ? list : [])) {
+        if (!m || !m.role) continue;
+        if (m.role === 'system') {
+          if (!out.length && !system.length) system.push(m);
+          continue;
+        }
+        if (m.role !== 'user' && m.role !== 'assistant') continue;
+        if (!promptHasContent(m.content)) continue;
+        if (!out.length) {
+          if (m.role === 'user') out.push(m);
+          continue;
+        }
+        const prev = out[out.length - 1];
+        if (prev.role === m.role) {
+          if (m.role === 'assistant') continue; // 连续 assistant：丢掉后一条
+          prev.content = mergePromptContent(prev.content, m.content); // 连续 user：合并
+          continue;
+        }
+        out.push(m);
+      }
+      return [...system, ...out];
     }
 
     function applyBeforePrompt(api) {
